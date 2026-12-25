@@ -90,6 +90,9 @@ const SHOW_CHEER = Q.get('cheer') !== '0', SOUND = Q.get('sound') !== '0';
 const ARRIVE = Math.max(0, num('arrive', 0)), SHOW_PROPS = Q.get('props') !== '0';
 const SHOW_SLED = Q.get('sled') !== '0';
 const PHONE = Q.get('phone') === '1';
+// 這一頁放在 OneComme（わんコメ）的模板資料夾裡開的時候，斗內直接跟 OneComme 拿，不用 YouTube 金鑰
+const OC = !PHONE && Q.get('onecomme') !== '0' && (Q.get('onecomme') === '1' || (location.port === '11180' && location.pathname.includes('/templates/')));
+const PAGES = 'https://dr1090a.github.io/reindeer-sleigh/';   // 手機連不到電腦的 localhost，手機頁一律開這個網址
 const KEY = 'reindeer-sleigh-v2';
 const peerOpts = () => { const b = Q.get('broker'); if (!b) return {}; const [host, port] = b.split(':'); return { host, port: +port, path: '/', secure: false }; };
 const hasPeer = typeof Peer !== 'undefined';
@@ -295,7 +298,7 @@ addEventListener('keydown', e => {
 /* ----- 手機連線 ----- */
 let setupDone = Q.get('setup') === '0' || AUTO > 0, sensorOn = 0, netMsg = '', conns = [];
 const lastBySid = {};
-const phoneUrl = location.protocol === 'file:' ? '' : location.origin + location.pathname + '?phone=1&room=' + room + (Q.get('broker') ? '&broker=' + Q.get('broker') : '');
+const phoneUrl = location.protocol === 'file:' ? '' : (OC ? PAGES : location.origin + location.pathname) + '?phone=1&room=' + room + (Q.get('broker') ? '&broker=' + Q.get('broker') : '');
 function startPeer() {
   const peer = new Peer('sleigh-' + room, peerOpts());
   peer.on('open', () => { netMsg = ''; });
@@ -588,6 +591,7 @@ function drawStatus() {
   };
   if (!AUTO) item(sensorOn, netMsg || (sensorOn ? '手機感應中' : '手機未連線'));
   if (ytWanted) item(ytOn, ytMsg || `YouTube 聊天室已連上${cheerCount ? `　加油 ×${cheerCount}` : ''}`);
+  if (OC) { const on = ocOn(); item(on, on ? `OneComme 已連上${cheerCount ? `　加油 ×${cheerCount}` : ''}` : ocMsg); }
 }
 
 /* ----- 提示、贊助榜、加油飄字 ----- */
@@ -701,7 +705,7 @@ try {
   }
   ytKey = localStorage.getItem(YT_KEY_STORE) || '';
 } catch (e) { ytKey = Q.get('ytkey') || ''; }
-const ytVid = parseVid(Q.get('yt')), ytWanted = !!Q.get('yt');
+const ytVid = parseVid(Q.get('yt')), ytWanted = !!Q.get('yt') && !OC;   // 接了 OneComme 就不再問 YouTube，免得同一筆算兩次
 let ytOn = 0, ytMsg = '', ytChat = '', ytToken = '', ytFirst = true;
 let ytSeen = { vid: ytVid, ids: [] };
 try { const o = JSON.parse(localStorage.getItem(YT_SEEN_STORE) || '{}'); if (o.vid === ytVid && Array.isArray(o.ids)) { ytSeen = o; ytFirst = false; } } catch (e) {}
@@ -766,6 +770,57 @@ if (ytWanted) {
   if (!ytVid) ytMsg = 'YouTube：看不懂 yt= 後面的網址';
   else if (!ytKey) ytMsg = 'YouTube：還沒給金鑰（網址加 &ytkey=…）';
   else { ytMsg = 'YouTube 連線中'; ytLoop(); }
+}
+
+/* ----- OneComme（わんコメ）：超級留言／超級貼圖自動加衝刺 ----- */
+// OneComme 給的是幣別符號不是代碼。台灣帳號看到的台幣就是單獨一個 $（美金會寫 US$）
+const OC_UNIT = { '$': 'TWD', 'NT$': 'TWD', 'US$': 'USD', '¥': 'JPY', '￥': 'JPY', 'JP¥': 'JPY', 'HK$': 'HKD', 'CN¥': 'CNY', '€': 'EUR', '£': 'GBP', 'S$': 'SGD', 'RM': 'MYR', '₩': 'KRW', 'A$': 'AUD', 'CA$': 'CAD', 'NZ$': 'NZD', '₱': 'PHP', '฿': 'THB', '₫': 'VND', 'Rp': 'IDR', '₹': 'INR', 'MX$': 'MXN', 'R$': 'BRL' };
+const OC_SEEN_STORE = 'reindeer-sleigh-ocseen', JEWEL = Math.max(0, num('jewel', 0));   // ?jewel=一顆寶石算台幣幾元，預設 0＝只感謝不加衝刺
+const ocLoadedAt = Date.now();
+let ocMsg = 'OneComme 連線中', ocReady = false, ocSeen = [];
+try { const a = JSON.parse(localStorage.getItem(OC_SEEN_STORE) || '[]'); if (Array.isArray(a)) ocSeen = a; } catch (e) {}
+const ocSeenSet = new Set(ocSeen), ocCheered = new Set();
+const ocOn = () => ocReady && typeof OneSDK !== 'undefined' && !!OneSDK.connected;
+function ocHandle(c) {
+  const d = c && c.data; if (!d || !d.id) return;
+  const id = (c.service || '') + ':' + d.id, t = Date.parse(d.timestamp);
+  const old = isFinite(t) && t < ocLoadedAt - 30000;   // 開這一頁之前的舊留言：不補算
+  const who = clip(String(d.displayName || d.name || '匿名').replace(/^@/, ''), 12);
+  const price = +d.price || 0, gift = d.giftType === 'superchat' || d.giftType === 'supersticker' || d.giftType === 'jewel';
+  if (price > 0 || gift) {
+    if (ocSeenSet.has(id)) return;   // 重新整理後不會重複加
+    ocSeenSet.add(id); ocSeen.push(id); if (ocSeen.length > 600) ocSeenSet.delete(ocSeen.shift());
+    if (old || price <= 0) return;
+    let twd = NaN;
+    if (d.giftType === 'jewel') twd = price * JEWEL;
+    else { const u = String(d.unit || '').trim(), code = OC_UNIT[u] || (RATE[u.toUpperCase()] ? u.toUpperCase() : ''); if (code) twd = price * RATE[code]; }
+    const units = isNaN(twd) ? 1 : Math.floor(twd / PER + 1e-6);   // 不認得的幣別算一次
+    const shown = d.paidText || '';
+    if (units > 0) { addSprint(units, who); toast(`${who}　${shown}　衝刺 +${units * SPRINT_SEC} 秒`, '#ffe9a8'); }
+    else toast(`謝謝 ${who} 的 ${shown}`);
+  } else if (!old && !ocCheered.has(id)) {
+    ocCheered.add(id); if (ocCheered.size > 3000) ocCheered.clear();
+    if (CHEER_RE.test(String(d.comment || '').replace(/<[^>]*>/g, ''))) cheer(who);
+  }
+}
+if (OC) {
+  const s = document.createElement('script');
+  s.src = '../__origin/js/onesdk.js';
+  s.onload = () => {
+    try {
+      const cfg = { mode: 'diff', disabledDelay: true, permissions: OneSDK.usePermission([OneSDK.PERM.COMMENT]) };
+      if (num('ocport', 0)) cfg.port = num('ocport', 0);
+      OneSDK.setup(cfg);
+      OneSDK.subscribe({ action: 'comments', callback: list => {
+        (list || []).forEach(c => { try { ocHandle(c); } catch (e) {} });
+        try { localStorage.setItem(OC_SEEN_STORE, JSON.stringify(ocSeen)); } catch (e) {}
+        save();
+      } });
+      OneSDK.connect(); ocReady = true;
+    } catch (e) { ocMsg = 'OneComme：接不起來（' + e.message + '）'; }
+  };
+  s.onerror = () => { ocMsg = 'OneComme：找不到 onesdk.js，這一頁要放在 OneComme 的模板資料夾裡'; };
+  document.head.appendChild(s);
 }
 function drawSetup() {
   const w = 820 * S, h = 620 * S, x = (W - w) / 2, y = (H - h) / 2;

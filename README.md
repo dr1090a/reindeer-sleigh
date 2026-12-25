@@ -14,6 +14,19 @@
 
 遙控器上有 ＋1 次、＋3 次、＋5 次、＋10 次，還有「按錯了，扣回一次」。
 
+## 用 OneComme（わんコメ）收超級留言（不用金鑰）
+
+OneComme 本來就連著聊天室，把這一頁放進它的模板資料夾，超級留言／超級貼圖就會自動加衝刺。
+
+1. 點兩下 `install-onecomme.bat`（會把 `index.html` 複製到 `%APPDATA%\onecomme\templates\custom\reindeer-sleigh`；之後這一頁有更新就再點一次）。
+2. OBS 的瀏覽器來源網址改成 `http://localhost:11180/templates/custom/reindeer-sleigh/index.html?arrive=8000`。
+3. OneComme 要開著、而且已經連上這場直播。畫面左下角出現「OneComme 已連上」就是好了。
+
+- 金額換算和下面 YouTube 那段一樣：滿 100 元加一次衝刺，不到只跳感謝。單獨一個 `$` 當台幣算。
+- 寶石（💎）預設只跳感謝；想讓寶石也加衝刺，網址加 `&jewel=一顆寶石算幾元`。
+- 只算開這一頁之後的斗內；重新整理不會重複算。
+- 手機 QR code 一樣掃畫面上的，手機頁會開在 GitHub Pages。
+
 ## 縮小版：今晚真的走到台灣
 
 網址加上 `?arrive=步數`，意思是「不加衝刺的話，走這麼多步剛好到台灣」：
