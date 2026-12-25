@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>麋鹿拉雪橇：芬蘭 → 台灣</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1430; overflow: hidden; font-family: "Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #phone { color: #fff; padding: 24px; box-sizing: border-box; height: 100%; text-align: center; -webkit-user-select: none; user-select: none; }
+  #phone h1 { font-size: 22px; margin: 8px 0; }
+  #phone p { color: #cfdcff; font-size: 15px; line-height: 1.6; }
+  #phone button { display: block; width: 100%; margin: 14px 0; padding: 22px; font-size: 20px; font-weight: 700; border: 0; border-radius: 16px; background: #ff5a5a; color: #fff; font-family: inherit; }
+  #phone button.alt { background: #33477d; }
+  #count, #lcount { font-size: 110px; font-weight: 800; line-height: 1.1; }
+  #sens { width: 100%; }
+  #lock { position: fixed; inset: 0; background: #000; color: #555; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  #lock #lcount { color: #333; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="phone" hidden>
+  <h1>麋鹿拉雪橇</h1>
+  <p id="pstat">連線中…</p>
+  <div id="choose">
+    <button id="bSensor">當感應器（綁在腿上或拿著）</button>
+    <button id="bRemote" class="alt">當遙控器（加衝刺秒數）</button>
+  </div>
+  <div id="sensor" hidden>
+    <div id="count">0</div>
+    <p>步</p>
+    <p>感應門檻 <span id="sensv"></span><br><input type="range" id="sens" min="0.5" max="4" step="0.1" value="1.3"></p>
+    <p>沒走也在跳：往右拉。走了不跳：往左拉。<br>螢幕要一直亮著，暗掉就不會算步數。</p>
+    <button id="bLock" class="alt">鎖定觸控（放口袋、綁腿前按）</button>
+  </div>
+  <div id="remote" hidden>
+    <button id="bSprint">＋衝刺</button>
+    <p id="rstate"></p>
+  </div>
+  <div id="lock" hidden><div id="lcount">0</div><p>長按 2 秒解鎖</p></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/d3-array@3/dist/d3-array.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/d3-geo@3/dist/d3-geo.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/topojson-client@3/dist/topojson-client.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+<script>
+/* ===== 設定（網址後面加參數就能改）=====
+   ?stride=0.7  一步算幾公尺，預設 0.7
+   ?sprint=10   每次衝刺加幾秒，預設 10
+   ?boost=3     衝刺期間距離倍率，預設 3
+   ?auto=4      不接手機，固定時速 4 公里自己走
+   ?sled=0      不畫雪橇
+   ?setup=0     不顯示手機連線畫面
+   ?reset=1     里程歸零，從芬蘭重新出發
+   鍵盤：空白鍵＝加一次衝刺，→ 鍵＝走一步（測試用） */
+const Q = new URLSearchParams(location.search);
+const num = (k, d) => { const v = parseFloat(Q.get(k)); return isFinite(v) ? v : d; };
+const STRIDE = num('stride', 0.7), SPRINT_SEC = num('sprint', 10), BOOST = num('boost', 3), AUTO = num('auto', 0);
+const SHOW_SLED = Q.get('sled') !== '0';
+const PHONE = Q.get('phone') === '1';
+const KEY = 'reindeer-sleigh-v2';
+const peerOpts = () => { const b = Q.get('broker'); if (!b) return {}; const [host, port] = b.split(':'); return { host, port: +port, path: '/', secure: false }; };
+const hasPeer = typeof Peer !== 'undefined';
+
+/* ================= 手機端 ================= */
+function makeStepDetector(getThreshold, onStep) {
+  let base = 9.8, lp = 0, last = 0, above = false;
+  return function (m, now) {
+    base += (m - base) * 0.02;
+    lp += ((m - base) - lp) * 0.35;
+    const th = getThreshold();
+    if (!above && lp > th && now - last > 260) { above = true; last = now; onStep(); }
+    else if (above && lp < th * 0.3) above = false;
+  };
+}
+
+function runPhone() {
+  const $ = id => document.getElementById(id);
+  document.getElementById('c').hidden = true; $('phone').hidden = false;
+  const room = (Q.get('room') || '').trim();
+  const sid = Math.random().toString(36).slice(2, 10);
+  let peer = null, conn = null, role = null, steps = 0;
+  const stat = s => { $('pstat').textContent = s; };
+  if (!room) { stat('網址裡沒有連線代碼，請重新掃電腦畫面上的 QR code。'); $('choose').hidden = true; return; }
+  if (!hasPeer) { stat('連線元件載入失敗，請確認手機有網路後重新整理。'); return; }
+
+  const send = o => { if (conn && conn.open) conn.send(o); };
+  function connect() {
+    if (!peer || peer.destroyed) {
+      peer = new Peer(undefined, peerOpts());
+      peer.on('open', dial);
+      peer.on('error', e => { stat(e.type === 'peer-unavailable' ? '找不到電腦那邊的畫面，確認網頁有開著。重試中…' : '連線有問題，重試中…'); retry(); });
+      peer.on('disconnected', retry);
+    } else if (peer.disconnected) peer.reconnect();
+    else dial();
+  }
+  function dial() {
+    if (conn && conn.open) return;
+    conn = peer.connect('sleigh-' + room, { reliable: true });
+    conn.on('open', () => { stat('已連上電腦'); send({ t: 'hello', role }); if (role === 'sensor') send({ t: 'steps', n: steps, sid }); });
+    conn.on('data', d => { if (d && d.t === 'state') $('rstate').textContent = d.sprint > 0 ? `衝刺剩 ${d.sprint.toFixed(0)} 秒` : `目前沒有衝刺　已走 ${d.steps} 步`; });
+    conn.on('close', () => { stat('斷線了，重試中…'); retry(); });
+  }
+  let timer = 0;
+  function retry() { clearTimeout(timer); timer = setTimeout(connect, 2500); }
+  connect();
+  setInterval(() => { if (role === 'sensor') send({ t: 'steps', n: steps, sid }); }, 1000);
+
+  async function keepAwake() { try { if (navigator.wakeLock) await navigator.wakeLock.request('screen'); } catch (e) {} }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && role === 'sensor') keepAwake(); });
+
+  $('bSensor').onclick = async () => {
+    try {
+      if (typeof DeviceMotionEvent !== 'undefined' && DeviceMotionEvent.requestPermission) {
+        if (await DeviceMotionEvent.requestPermission() !== 'granted') { stat('沒有拿到動作感測器的權限，請重新整理後按「允許」。'); return; }
+      }
+    } catch (e) { stat('動作感測器開不起來：' + e.message); return; }
+    role = 'sensor'; $('choose').hidden = true; $('sensor').hidden = false; send({ t: 'hello', role }); keepAwake();
+    const sens = $('sens'); const show = () => { $('sensv').textContent = sens.value; }; sens.oninput = show; show();
+    const detect = makeStepDetector(() => +sens.value, () => { steps++; $('count').textContent = steps; $('lcount').textContent = steps; send({ t: 'steps', n: steps, sid }); });
+    let got = false;
+    addEventListener('devicemotion', e => {
+      const a = e.accelerationIncludingGravity; if (!a || a.x == null) return;
+      got = true; detect(Math.hypot(a.x, a.y, a.z), performance.now());
+    });
+    setTimeout(() => { if (!got) stat('這支手機沒有送出動作資料。網頁必須是 https 開頭才行。'); }, 3000);
+  };
+  $('bRemote').onclick = () => { role = 'remote'; $('choose').hidden = true; $('remote').hidden = false; send({ t: 'hello', role }); };
+  $('bSprint').textContent = `＋${SPRINT_SEC} 秒衝刺`;
+  $('bSprint').onclick = () => send({ t: 'sprint' });
+
+  let hold = 0;
+  $('bLock').onclick = () => { $('lock').hidden = false; };
+  $('lock').addEventListener('touchstart', e => { e.preventDefault(); hold = setTimeout(() => { $('lock').hidden = true; }, 2000); }, { passive: false });
+  $('lock').addEventListener('touchend', () => clearTimeout(hold));
+  $('lock').addEventListener('mousedown', () => { hold = setTimeout(() => { $('lock').hidden = true; }, 2000); });
+  $('lock').addEventListener('mouseup', () => clearTimeout(hold));
+}
+
+/* ================= 電腦端（OBS 畫面）================= */
+function runDisplay() {
+const FROM = { name: '芬蘭 羅瓦涅米', lon: 25.73, lat: 66.50 };
+const TO   = { name: '台灣', lon: 120.67, lat: 24.15 };
+const EARTH = 6371;
+const rad = d => d * Math.PI / 180, deg = r => r * 180 / Math.PI;
+function haversine(a, b) {
+  const dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;
+  return 2 * EARTH * Math.asin(Math.sqrt(h));
+}
+const TOTAL = haversine(FROM, TO);
+function interp(t) {
+  const d = TOTAL / EARTH;
+  const A = Math.sin((1 - t) * d) / Math.sin(d), B = Math.sin(t * d) / Math.sin(d);
+  const p1 = rad(FROM.lat), l1 = rad(FROM.lon), p2 = rad(TO.lat), l2 = rad(TO.lon);
+  const x = A * Math.cos(p1) * Math.cos(l1) + B * Math.cos(p2) * Math.cos(l2);
+  const y = A * Math.cos(p1) * Math.sin(l1) + B * Math.cos(p2) * Math.sin(l2);
+  const z = A * Math.sin(p1) + B * Math.sin(p2);
+  return { lat: deg(Math.atan2(z, Math.hypot(x, y))), lon: deg(Math.atan2(y, x)) };
+}
+
+/* ----- 存檔 ----- */
+let km = 0, steps = 0, room = '';
+try {
+  if (Q.get('reset') === '1') { const o = JSON.parse(localStorage.getItem(KEY) || '{}'); localStorage.setItem(KEY, JSON.stringify({ room: o.room })); }
+  const o = JSON.parse(localStorage.getItem(KEY) || '{}');
+  km = +o.km || 0; steps = +o.steps || 0; room = o.room || '';
+} catch (e) {}
+if (!room) room = Array.from({ length: 8 }, () => 'abcdefghjkmnpqrstuvwxyz23456789'[Math.floor(Math.random() * 31)]).join('');
+km = Math.min(Math.max(km, 0), TOTAL);
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify({ km, steps, room })); } catch (e) {} };
+save();
+
+/* ----- 步數與衝刺 ----- */
+let log = [], sprintLeft = 0, sprintSteps = 0, sprintEndAt = -1e9, sprintEndSteps = 0, vS = 0, v60 = 0;
+function addSteps(n) {
+  if (n <= 0 || km >= TOTAL) return;
+  const d = n * STRIDE * (sprintLeft > 0 ? BOOST : 1) / 1000;
+  km = Math.min(TOTAL, km + d); steps += n;
+  if (sprintLeft > 0) sprintSteps += n;
+  log.push({ at: performance.now(), d });
+}
+function addSprint() { if (sprintLeft <= 0) sprintSteps = 0; sprintLeft += SPRINT_SEC; }
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); addSprint(); }
+  else if (e.code === 'ArrowRight') addSteps(1);
+  else if (e.code === 'KeyH') setupDone = true;
+});
+
+/* ----- 手機連線 ----- */
+let setupDone = Q.get('setup') === '0' || AUTO > 0, sensorOn = 0, netMsg = '', conns = [];
+const lastBySid = {};
+const phoneUrl = location.protocol === 'file:' ? '' : location.origin + location.pathname + '?phone=1&room=' + room + (Q.get('broker') ? '&broker=' + Q.get('broker') : '');
+if (hasPeer && !AUTO) {
+  const peer = new Peer('sleigh-' + room, peerOpts());
+  peer.on('open', () => { netMsg = ''; });
+  peer.on('disconnected', () => setTimeout(() => { if (!peer.destroyed) peer.reconnect(); }, 2500));
+  peer.on('error', e => { netMsg = e.type === 'unavailable-id' ? '這個頁面好像開了兩份，請只留一份' : '連線服務暫時連不上'; });
+  peer.on('connection', c => {
+    conns.push(c);
+    c.on('data', d => {
+      if (!d) return;
+      if (d.t === 'hello') { c.role = d.role; if (d.role === 'sensor') setupDone = true; }
+      else if (d.t === 'steps') {
+        c.role = 'sensor'; c.seen = performance.now(); setupDone = true;
+        const prev = lastBySid[d.sid] || 0, delta = d.n - prev;
+        lastBySid[d.sid] = Math.max(prev, d.n);
+        if (delta > 0) addSteps(Math.min(delta, 200));
+      } else if (d.t === 'sprint') addSprint();
+    });
+    c.on('close', () => { conns = conns.filter(x => x !== c); });
+  });
+  setInterval(() => {
+    const now = performance.now();
+    sensorOn = conns.some(c => c.open && c.role === 'sensor' && now - (c.seen || 0) < 4000) ? 1 : 0;
+    conns.forEach(c => { if (c.open) c.send({ t: 'state', sprint: Math.max(0, sprintLeft), steps, km }); });
+  }, 500);
+} else if (!hasPeer && !AUTO) netMsg = '連線元件載入失敗（沒有網路？）';
+
+/* ----- 畫布 ----- */
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+let W = 0, H = 0, S = 1, mapCanvas = null, projection = null, land = null, qrCanvas = null;
+const hasD3 = typeof d3 !== 'undefined' && d3.geoOrthographic;
+const FONT = '"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif';
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = cv.width = Math.round(innerWidth * dpr); H = cv.height = Math.round(innerHeight * dpr);
+  S = H / 1080; buildMap();
+}
+addEventListener('resize', resize);
+cv.addEventListener('click', () => { setupDone = true; });
+
+if (phoneUrl && typeof qrcode !== 'undefined') {
+  try {
+    const qr = qrcode(0, 'M'); qr.addData(phoneUrl); qr.make();
+    const n = qr.getModuleCount(), px = 8, q = 4;
+    qrCanvas = document.createElement('canvas'); qrCanvas.width = qrCanvas.height = (n + q * 2) * px;
+    const c = qrCanvas.getContext('2d'); c.fillStyle = '#fff'; c.fillRect(0, 0, qrCanvas.width, qrCanvas.height); c.fillStyle = '#000';
+    for (let r = 0; r < n; r++) for (let k = 0; k < n; k++) if (qr.isDark(r, k)) c.fillRect((k + q) * px, (r + q) * px, px, px);
+  } catch (e) { qrCanvas = null; }
+}
+
+/* ----- 地圖 ----- */
+const MAP = { w: 470, h: 350, m: 36 };
+function buildMap() {
+  if (!hasD3) return;
+  const w = Math.round(MAP.w * S), h = Math.round(MAP.h * S), pad = 46 * S;
+  mapCanvas = document.createElement('canvas'); mapCanvas.width = w; mapCanvas.height = h;
+  const c = mapCanvas.getContext('2d');
+  const route = { type: 'LineString', coordinates: [[FROM.lon, FROM.lat], [TO.lon, TO.lat]] };
+  const mid = interp(0.5);
+  projection = d3.geoOrthographic().rotate([-mid.lon, -mid.lat]).fitExtent([[pad, pad], [w - pad, h - pad]], route);
+  const path = d3.geoPath(projection, c);
+  c.fillStyle = '#10214a'; c.fillRect(0, 0, w, h);
+  c.beginPath(); path(d3.geoGraticule10()); c.strokeStyle = 'rgba(255,255,255,.08)'; c.lineWidth = S; c.stroke();
+  if (land) { c.beginPath(); path(land); c.fillStyle = '#5d7391'; c.fill(); c.strokeStyle = '#8ea3c0'; c.lineWidth = .8 * S; c.stroke(); }
+  c.beginPath(); path(route); c.setLineDash([6 * S, 6 * S]); c.strokeStyle = '#ffe9a8'; c.lineWidth = 2 * S; c.stroke(); c.setLineDash([]);
+  c.font = `600 ${17 * S}px ${FONT}`; c.textBaseline = 'middle';
+  [[FROM, 'left', 10, -16], [TO, 'right', -12, 4]].forEach(([p, align, dx, dy]) => {
+    const [x, y] = projection([p.lon, p.lat]);
+    c.beginPath(); c.arc(x, y, 5 * S, 0, 7); c.fillStyle = '#fff'; c.fill();
+    c.textAlign = align; c.fillText(p.name, x + dx * S, y + dy * S);
+  });
+}
+if (hasD3) fetch('https://cdn.jsdelivr.net/npm/world-atlas@2/land-50m.json').then(r => r.json())
+  .then(t => { land = topojson.feature(t, t.objects.land); buildMap(); }).catch(() => {});
+
+function roundRect(x, y, w, h, r) {
+  g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+}
+function drawMap(pos, now) {
+  if (!mapCanvas) return;
+  const w = mapCanvas.width, h = mapCanvas.height, x0 = W - w - MAP.m * S, y0 = MAP.m * S;
+  g.save(); roundRect(x0, y0, w, h, 18 * S); g.clip(); g.drawImage(mapCanvas, x0, y0); g.translate(x0, y0);
+  const path = d3.geoPath(projection, g);
+  g.beginPath(); path({ type: 'LineString', coordinates: [[FROM.lon, FROM.lat], [pos.lon, pos.lat]] });
+  g.strokeStyle = '#ff5a5a'; g.lineWidth = 3 * S; g.stroke();
+  const [mx, my] = projection([pos.lon, pos.lat]), pulse = (now / 1000) % 1.6 / 1.6;
+  g.beginPath(); g.arc(mx, my, (6 + pulse * 16) * S, 0, 7); g.strokeStyle = `rgba(255,90,90,${1 - pulse})`; g.lineWidth = 2 * S; g.stroke();
+  g.beginPath(); g.arc(mx, my, 6 * S, 0, 7); g.fillStyle = '#ff5a5a'; g.fill(); g.strokeStyle = '#fff'; g.stroke();
+  g.restore();
+  roundRect(x0, y0, w, h, 18 * S); g.strokeStyle = 'rgba(255,255,255,.35)'; g.lineWidth = 2 * S; g.stroke();
+}
+
+/* ----- 雪景 ----- */
+const rnd = n => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+const stars = Array.from({ length: 140 }, (_, i) => ({ x: rnd(i), y: rnd(i + 500) * .55, r: .6 + rnd(i + 900) * 1.4, p: rnd(i + 77) * 6 }));
+const flakes = Array.from({ length: 170 }, (_, i) => ({ x: rnd(i + 11), y: rnd(i + 222), r: 1.5 + rnd(i + 333) * 3, v: .04 + rnd(i + 444) * .08, w: rnd(i + 555) * 6 }));
+const UNITS_PER_KM = 54000;   // 每 2 公里（散步約半小時）經過同一棵樹
+const SLOT = 400, LOOP = 270;
+let scroll = 0;
+
+function drawPine(x, base, h, special) {
+  const w = h * .52;
+  g.fillStyle = '#4a3324'; g.fillRect(x - h * .04, base - h * .16, h * .08, h * .18);
+  for (let k = 0; k < 3; k++) {
+    const top = base - h + k * h * .24, bot = base - h * .14 - (2 - k) * h * .2, half = w * (.42 + k * .29);
+    g.beginPath(); g.moveTo(x, top); g.lineTo(x + half, bot); g.lineTo(x - half, bot); g.closePath(); g.fillStyle = '#1e4a3a'; g.fill();
+    g.beginPath(); g.moveTo(x, top); g.lineTo(x + half * .5, top + (bot - top) * .5); g.lineTo(x, top + (bot - top) * .36);
+    g.lineTo(x - half * .5, top + (bot - top) * .5); g.closePath(); g.fillStyle = '#eef4ff'; g.fill();
+  }
+  if (special) {
+    g.fillStyle = '#e23b3b'; g.fillRect(x - w * .2, base - h * .5, w * .4, h * .06); g.fillRect(x + w * .08, base - h * .5, h * .05, h * .2);
+    g.fillStyle = '#ffd94a'; g.beginPath();
+    for (let k = 0; k < 10; k++) { const a = -Math.PI / 2 + k * Math.PI / 5, r = (k % 2 ? .035 : .08) * h; g.lineTo(x + Math.cos(a) * r, base - h - h * .02 + Math.sin(a) * r); }
+    g.closePath(); g.fill();
+  }
+}
+function hills(par, baseY, amp, color) {
+  const off = scroll * par;
+  g.beginPath(); g.moveTo(0, H);
+  for (let px = 0; px <= W + 20 * S; px += 20 * S) { const u = px / S + off; g.lineTo(px, (baseY + Math.sin(u / 310) * amp + Math.sin(u / 127 + 1.3) * amp * .4) * S); }
+  g.lineTo(W, H); g.closePath(); g.fillStyle = color; g.fill();
+}
+function drawScene(t) {
+  const sky = g.createLinearGradient(0, 0, 0, H * .8);
+  sky.addColorStop(0, '#060d24'); sky.addColorStop(.6, '#16265a'); sky.addColorStop(1, '#3b4f86');
+  g.fillStyle = sky; g.fillRect(0, 0, W, H);
+  stars.forEach(s => { g.globalAlpha = .45 + .55 * Math.sin(t * 1.3 + s.p) ** 2; g.beginPath(); g.arc(s.x * W, s.y * H, s.r * S, 0, 7); g.fillStyle = '#fff'; g.fill(); });
+  g.globalAlpha = 1;
+  for (let b = 0; b < 3; b++) {
+    const grad = g.createLinearGradient(0, H * (.08 + b * .07), 0, H * (.36 + b * .07));
+    grad.addColorStop(0, 'rgba(90,255,190,0)'); grad.addColorStop(.45, `rgba(90,255,190,${.13 - b * .03})`); grad.addColorStop(1, 'rgba(120,140,255,0)');
+    g.beginPath(); g.moveTo(0, H);
+    for (let px = 0; px <= W + 40 * S; px += 40 * S) { const u = px / S; g.lineTo(px, (110 + b * 70 + Math.sin(u / 260 + t * .12 + b * 2) * 46 + Math.sin(u / 90 - t * .2 + b) * 14) * S); }
+    g.lineTo(W, H); g.closePath(); g.fillStyle = grad; g.fill();
+  }
+  hills(.08, 690, 46, '#26386b'); hills(.25, 770, 30, '#7f95c4');
+  let off = scroll * .5;
+  for (let i = Math.floor(off / 260) - 1; i * 260 - off < W / S + 200; i++)
+    if (rnd(i * 3 + 7) < .55) drawPine((i * 260 + rnd(i) * 160 - off) * S, 838 * S, (110 + rnd(i + 40) * 70) * S, false);
+  hills(.5, 836, 10, '#c3d2ee');
+  off = scroll;
+  for (let i = Math.floor(off / SLOT) - 1; i * SLOT - off < W / S + 300; i++) {
+    const special = ((i % LOOP) + LOOP) % LOOP === 8;
+    if (special || rnd(i * 5 + 1) < .5) drawPine((i * SLOT + rnd(i + 9) * 220 - off) * S, 900 * S, (special ? 330 : 210 + rnd(i + 60) * 130) * S, special);
+  }
+  hills(1, 900, 8, '#eef4ff');
+  g.strokeStyle = 'rgba(150,175,215,.55)'; g.lineWidth = 3 * S;
+  [972, 992].forEach(y => { g.beginPath(); g.moveTo(0, y * S); g.lineTo(.2 * W, y * S); g.stroke(); });
+}
+function drawSled(t) {
+  const bob = Math.min(1, vS / 3) * Math.sin(t * 6) * 1.5, x = W * .17, y = (975 + bob) * S, u = S;
+  g.save(); g.translate(x, y);
+  g.strokeStyle = '#d8b24a'; g.lineWidth = 7 * u; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(-150 * u, 0); g.lineTo(120 * u, 0); g.quadraticCurveTo(165 * u, 0, 160 * u, -44 * u); g.stroke();
+  g.lineWidth = 5 * u; [-100, 60].forEach(px => { g.beginPath(); g.moveTo(px * u, 0); g.lineTo(px * u, -30 * u); g.stroke(); });
+  g.beginPath(); g.moveTo(-160 * u, -30 * u); g.lineTo(130 * u, -30 * u);
+  g.quadraticCurveTo(140 * u, -70 * u, 100 * u, -78 * u); g.lineTo(-70 * u, -78 * u);
+  g.quadraticCurveTo(-110 * u, -80 * u, -120 * u, -150 * u); g.quadraticCurveTo(-170 * u, -150 * u, -160 * u, -30 * u);
+  g.closePath(); g.fillStyle = '#c62f3a'; g.fill(); g.strokeStyle = '#ffd94a'; g.lineWidth = 4 * u; g.stroke();
+  g.restore();
+  g.strokeStyle = '#8a6a44'; g.lineWidth = 4 * S;
+  g.beginPath(); g.moveTo(x + 135 * S, y - 55 * S); g.quadraticCurveTo(W * .32, y - 20 * S, W * .44, 860 * S); g.stroke();
+}
+function drawSnow(t) {
+  g.fillStyle = 'rgba(255,255,255,.85)';
+  flakes.forEach(f => {
+    const y = ((f.y + t * f.v) % 1) * H, x = (((f.x - scroll / 60 * .02 + Math.sin(t * .7 + f.w) * .01) % 1) + 1) % 1 * W;
+    g.beginPath(); g.arc(x, y, f.r * S, 0, 7); g.fill();
+  });
+}
+
+/* ----- 里程表、衝刺、狀態 ----- */
+const fmt = n => n.toLocaleString('en-US', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+function drawHud(pos) {
+  const x = 36 * S, y = 36 * S, w = 640 * S, h = 292 * S, left = TOTAL - km, done = left <= 0;
+  roundRect(x, y, w, h, 18 * S); g.fillStyle = 'rgba(6,13,36,.72)'; g.fill(); g.strokeStyle = 'rgba(255,255,255,.35)'; g.lineWidth = 2 * S; g.stroke();
+  g.textAlign = 'left'; g.textBaseline = 'alphabetic'; g.fillStyle = '#cfdcff';
+  g.font = `600 ${26 * S}px ${FONT}`; g.fillText(`${FROM.name} → ${TO.name}`, x + 28 * S, y + 50 * S);
+  g.fillStyle = '#fff'; g.font = `800 ${66 * S}px ${FONT}`; g.fillText(done ? '已抵達' : `剩 ${fmt(left)} km`, x + 28 * S, y + 128 * S);
+  g.fillStyle = 'rgba(255,255,255,.18)'; g.fillRect(x + 28 * S, y + 150 * S, w - 56 * S, 6 * S);
+  g.fillStyle = '#ff5a5a'; g.fillRect(x + 28 * S, y + 150 * S, Math.max(3 * S, (w - 56 * S) * km / TOTAL), 6 * S);
+  g.fillStyle = '#cfdcff'; g.font = `500 ${24 * S}px ${FONT}`;
+  g.fillText(AUTO ? `已前進 ${fmt(km)} km` : `已前進 ${fmt(km)} km　${steps.toLocaleString('en-US')} 步`, x + 28 * S, y + 198 * S);
+  let eta = '預計抵達　站著不會到';
+  if (done) eta = '辛苦了';
+  else if (v60 > 0.05) { const d = new Date(Date.now() + left / v60 * 3600e3); eta = `預計抵達 ${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`; }
+  g.fillText(`時速 ${vS.toFixed(1)} km/h　${eta}`, x + 28 * S, y + 234 * S);
+  g.fillText(`目前位置 ${Math.abs(pos.lat).toFixed(4)}°${pos.lat >= 0 ? 'N' : 'S'}　${Math.abs(pos.lon).toFixed(4)}°${pos.lon >= 0 ? 'E' : 'W'}`, x + 28 * S, y + 270 * S);
+}
+function drawSprint(now) {
+  const cx = (676 + (W / S - MAP.w - MAP.m)) / 2 * S;
+  g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+  if (sprintLeft > 0) {
+    const p = .5 + .5 * Math.sin(now / 90);
+    const v = g.createRadialGradient(W / 2, H / 2, H * .35, W / 2, H / 2, H * .9);
+    v.addColorStop(0, 'rgba(255,40,40,0)'); v.addColorStop(1, `rgba(255,40,40,${.25 + p * .2})`);
+    g.fillStyle = v; g.fillRect(0, 0, W, H);
+    g.font = `900 ${104 * S}px ${FONT}`; g.lineWidth = 12 * S; g.strokeStyle = '#7a0f18'; g.lineJoin = 'round';
+    const txt = `衝刺！${sprintLeft.toFixed(1)}`;
+    g.strokeText(txt, cx, 160 * S); g.fillStyle = '#fff'; g.fillText(txt, cx, 160 * S);
+    g.font = `700 ${30 * S}px ${FONT}`; g.lineWidth = 6 * S;
+    const sub = `距離 ×${BOOST}　這次跑了 ${sprintSteps} 步`;
+    g.strokeText(sub, cx, 214 * S); g.fillStyle = '#ffe9a8'; g.fillText(sub, cx, 214 * S);
+  } else if (now - sprintEndAt < 5000) {
+    g.font = `800 ${52 * S}px ${FONT}`; g.lineWidth = 8 * S; g.strokeStyle = '#0b1430'; g.lineJoin = 'round';
+    const txt = `衝刺結束　${sprintEndSteps} 步`;
+    g.strokeText(txt, cx, 150 * S); g.fillStyle = '#fff'; g.fillText(txt, cx, 150 * S);
+  }
+}
+function drawStatus() {
+  if (AUTO) return;
+  g.textAlign = 'left'; g.textBaseline = 'middle'; g.font = `500 ${20 * S}px ${FONT}`;
+  g.beginPath(); g.arc(48 * S, 1046 * S, 7 * S, 0, 7); g.fillStyle = sensorOn ? '#4ade80' : '#94a3b8'; g.fill();
+  g.fillStyle = 'rgba(40,55,90,.85)'; g.fillText(netMsg || (sensorOn ? '手機感應中' : '手機未連線'), 64 * S, 1047 * S);
+}
+function drawSetup() {
+  const w = 820 * S, h = 620 * S, x = (W - w) / 2, y = (H - h) / 2;
+  g.fillStyle = 'rgba(3,7,20,.8)'; g.fillRect(0, 0, W, H);
+  roundRect(x, y, w, h, 24 * S); g.fillStyle = '#0f1b3d'; g.fill(); g.strokeStyle = 'rgba(255,255,255,.4)'; g.lineWidth = 2 * S; g.stroke();
+  g.textAlign = 'center'; g.textBaseline = 'alphabetic'; g.fillStyle = '#fff';
+  g.font = `800 ${38 * S}px ${FONT}`; g.fillText('用手機掃這個 QR code', W / 2, y + 70 * S);
+  g.font = `500 ${22 * S}px ${FONT}`; g.fillStyle = '#cfdcff';
+  if (qrCanvas) {
+    const q = 340 * S; g.imageSmoothingEnabled = false; g.drawImage(qrCanvas, (W - q) / 2, y + 100 * S, q, q); g.imageSmoothingEnabled = true;
+    g.fillText('兩支手機都掃：一支選「感應器」，一支選「遙控器」', W / 2, y + 490 * S);
+    g.fillStyle = '#ff9a9a'; g.fillText('這個畫面不要讓觀眾看到，手機連上後會自動消失', W / 2, y + 530 * S);
+  } else {
+    g.fillText(phoneUrl ? 'QR code 產生不出來，請確認電腦有網路' : '這個檔案要先放上 GitHub Pages（https 網址），', W / 2, y + 260 * S);
+    if (!phoneUrl) g.fillText('手機才連得到。放上去之後再開那個網址。', W / 2, y + 300 * S);
+  }
+  g.fillStyle = '#94a3b8'; g.fillText(netMsg || '點一下畫面或按 H 可以先關掉這個視窗', W / 2, y + 580 * S);
+}
+
+/* ----- 主迴圈 ----- */
+let last = performance.now(), t = 0, saved = 0;
+function frame(now) {
+  const dt = Math.min(Math.max(0, (now - last) / 1000), 5); last = now; t += Math.min(dt, .1);
+  if (AUTO && km < TOTAL) { km = Math.min(TOTAL, km + AUTO * dt / 3600); vS = v60 = AUTO; }
+  else {
+    log = log.filter(e => now - e.at < 60000);
+    let d5 = 0, d60 = 0; log.forEach(e => { d60 += e.d; if (now - e.at < 5000) d5 += e.d; });
+    v60 = d60 / 60 * 3600; vS += (d5 / 5 * 3600 - vS) * Math.min(1, dt * 2);
+    if (vS < 0.01) vS = 0;
+  }
+  scroll += vS / 3600 * UNITS_PER_KM * Math.min(dt, .1);
+  if (sprintLeft > 0) { sprintLeft -= dt; if (sprintLeft <= 0) { sprintLeft = 0; sprintEndAt = now; sprintEndSteps = sprintSteps; } }
+  if (now - saved > 3000) { saved = now; save(); }
+  const pos = interp(km / TOTAL);
+  drawScene(t); if (SHOW_SLED) drawSled(t); drawSnow(t);
+  drawHud(pos); drawMap(pos, now); drawSprint(now); drawStatus();
+  if (!setupDone) drawSetup();
+  requestAnimationFrame(frame);
+}
+window.__sleigh = { addSteps, addSprint, state: () => ({ km, steps, sprintLeft, sensorOn, room }) };
+resize(); requestAnimationFrame(frame);
+}
+
+if (PHONE) runPhone(); else runDisplay();
+</script>
+</body>
+</html>
