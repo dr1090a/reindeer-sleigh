@@ -52,7 +52,7 @@
     <p id="rstate"></p>
   </div>
   <div id="sensorSet" hidden>
-    <p>感應門檻 <span id="sensv"></span><br><input type="range" id="sens" min="0.5" max="4" step="0.1" value="1.3"></p>
+    <p>感應門檻 <span id="sensv"></span><br><input type="range" id="sens" min="0.5" max="6" step="0.1" value="2.2"></p>
     <p>沒走也在跳：往右拉。走了不跳：往左拉。<br>螢幕要一直亮著，暗掉就不會算步數。</p>
     <button id="bLock" class="alt">鎖定觸控（放口袋、綁腿前按）</button>
   </div>
@@ -101,7 +101,8 @@ function makeStepDetector(getThreshold, onStep) {
     base += (m - base) * 0.02;
     lp += ((m - base) - lp) * 0.35;
     const th = getThreshold();
-    if (!above && lp > th && now - last > 260) { above = true; last = now; onStep(); }
+    // 兩步之間至少隔 0.35 秒（每分鐘最多約 170 步），一步的回彈才不會被算成第二步
+    if (!above && lp > th && now - last > 350) { above = true; last = now; onStep(); }
     else if (above && lp < th * 0.3) above = false;
   };
 }
@@ -155,7 +156,12 @@ function runPhone() {
     role = 'sensor'; $('choose').hidden = true; $('phone').classList.add('both');
     $('sensor').hidden = false; $('remote').hidden = false; $('sensorSet').hidden = false;
     send({ t: 'hello', role }); keepAwake();
-    const sens = $('sens'); const show = () => { $('sensv').textContent = sens.value; }; sens.oninput = show; show();
+    // 感應門檻調過就記在這支手機，重新整理不用再調
+    const sens = $('sens'), SENS_KEY = 'reindeer-sleigh-sens';
+    try { const v = parseFloat(localStorage.getItem(SENS_KEY)); if (v >= +sens.min && v <= +sens.max) sens.value = v; } catch (e) {}
+    const show = () => { $('sensv').textContent = sens.value; };
+    sens.oninput = () => { show(); try { localStorage.setItem(SENS_KEY, sens.value); } catch (e) {} };
+    show();
     // 手指點螢幕的震動不要算成一步：點下去之後的 0.4 秒不計步
     let muteUntil = 0;
     $('phone').addEventListener('pointerdown', () => { muteUntil = performance.now() + 400; });
