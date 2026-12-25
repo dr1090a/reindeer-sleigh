@@ -7,7 +7,17 @@
 <style>
   html, body { margin: 0; height: 100%; background: #0b1430; overflow: hidden; font-family: "Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif; }
   canvas { display: block; width: 100vw; height: 100vh; }
-  #phone { color: #fff; padding: 24px; box-sizing: border-box; height: 100%; text-align: center; -webkit-user-select: none; user-select: none; }
+  #phone { color: #fff; padding: 24px; box-sizing: border-box; height: 100%; overflow-y: auto; text-align: center; -webkit-user-select: none; user-select: none; }
+  #phone button { touch-action: manipulation; }
+  /* 計步和遙控放同一頁時排緊一點，按鈕不用捲就按得到 */
+  #phone.both { padding: 14px 20px; }
+  #phone.both h1 { display: none; }
+  #phone.both p { margin: 6px 0; }
+  #phone.both #sensor { display: flex; align-items: baseline; justify-content: center; gap: 8px; }
+  #phone.both #count { font-size: 64px; }
+  #phone.both button { margin: 10px 0; padding: 18px; }
+  #phone.both .row button { margin: 0; padding: 16px 4px; }
+  #phone.both #sensorSet { margin-top: 18px; border-top: 1px solid #33477d; padding-top: 8px; }
   #phone h1 { font-size: 22px; margin: 8px 0; }
   #phone p { color: #cfdcff; font-size: 15px; line-height: 1.6; }
   #phone button { display: block; width: 100%; margin: 14px 0; padding: 22px; font-size: 20px; font-weight: 700; border: 0; border-radius: 16px; background: #ff5a5a; color: #fff; font-family: inherit; }
@@ -28,21 +38,23 @@
   <h1>麋鹿拉雪橇</h1>
   <p id="pstat">連線中…</p>
   <div id="choose">
-    <button id="bSensor">當感應器（綁在腿上或拿著）</button>
-    <button id="bRemote" class="alt">當遙控器（加衝刺秒數）</button>
+    <button id="bSensor">計步＋加衝刺（這支手機全包）</button>
+    <button id="bRemote" class="alt">只當遙控器（另一支手機用）</button>
   </div>
   <div id="sensor" hidden>
     <div id="count">0</div>
     <p>步</p>
-    <p>感應門檻 <span id="sensv"></span><br><input type="range" id="sens" min="0.5" max="4" step="0.1" value="1.3"></p>
-    <p>沒走也在跳：往右拉。走了不跳：往左拉。<br>螢幕要一直亮著，暗掉就不會算步數。</p>
-    <button id="bLock" class="alt">鎖定觸控（放口袋、綁腿前按）</button>
   </div>
   <div id="remote" hidden>
     <button id="bSprint">＋衝刺</button>
     <div class="row"><button class="alt" data-n="3"></button><button class="alt" data-n="5"></button><button class="alt" data-n="10"></button></div>
     <button id="bUndo" class="alt">按錯了，扣回一次</button>
     <p id="rstate"></p>
+  </div>
+  <div id="sensorSet" hidden>
+    <p>感應門檻 <span id="sensv"></span><br><input type="range" id="sens" min="0.5" max="4" step="0.1" value="1.3"></p>
+    <p>沒走也在跳：往右拉。走了不跳：往左拉。<br>螢幕要一直亮著，暗掉就不會算步數。</p>
+    <button id="bLock" class="alt">鎖定觸控（放口袋、綁腿前按）</button>
   </div>
   <div id="lock" hidden><div id="lcount">0</div><p>長按 2 秒解鎖</p></div>
 </div>
@@ -139,9 +151,18 @@ function runPhone() {
         if (await DeviceMotionEvent.requestPermission() !== 'granted') { stat('沒有拿到動作感測器的權限，請重新整理後按「允許」。'); return; }
       }
     } catch (e) { stat('動作感測器開不起來：' + e.message); return; }
-    role = 'sensor'; $('choose').hidden = true; $('sensor').hidden = false; send({ t: 'hello', role }); keepAwake();
+    // 同一支手機又計步又當遙控器：三塊一起顯示
+    role = 'sensor'; $('choose').hidden = true; $('phone').classList.add('both');
+    $('sensor').hidden = false; $('remote').hidden = false; $('sensorSet').hidden = false;
+    send({ t: 'hello', role }); keepAwake();
     const sens = $('sens'); const show = () => { $('sensv').textContent = sens.value; }; sens.oninput = show; show();
-    const detect = makeStepDetector(() => +sens.value, () => { steps++; $('count').textContent = steps; $('lcount').textContent = steps; send({ t: 'steps', n: steps, sid }); });
+    // 手指點螢幕的震動不要算成一步：點下去之後的 0.4 秒不計步
+    let muteUntil = 0;
+    $('phone').addEventListener('pointerdown', () => { muteUntil = performance.now() + 400; });
+    const detect = makeStepDetector(() => +sens.value, () => {
+      if (performance.now() < muteUntil) return;
+      steps++; $('count').textContent = steps; $('lcount').textContent = steps; send({ t: 'steps', n: steps, sid });
+    });
     let got = false;
     addEventListener('devicemotion', e => {
       const a = e.accelerationIncludingGravity; if (!a || a.x == null) return;
