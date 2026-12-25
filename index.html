@@ -61,6 +61,8 @@
    ?sled=0      不畫雪橇
    ?setup=0     不顯示手機連線畫面
    ?reset=1     里程歸零，從芬蘭重新出發
+   ?arrive=8000 縮小版：不加衝刺的話走 8000 步剛好到台灣（這時 stride 不管用）。直播中改數字，位置不會跑掉
+   ?props=0     路邊不要放各地的東西
    ?yt=直播網址或影片ID&ytkey=金鑰
                 YouTube 超級留言／超級貼圖自動加衝刺。金鑰帶一次就會記在這台電腦，之後網址可以不帶
    ?per=100     台幣幾元換一次衝刺，預設 100（外幣用大約的匯率換算）
@@ -73,6 +75,7 @@ const num = (k, d) => { const v = parseFloat(Q.get(k)); return isFinite(v) ? v :
 const STRIDE = num('stride', 0.7), SPRINT_SEC = num('sprint', 10), BOOST = num('boost', 3), AUTO = num('auto', 0);
 const PER = Math.max(1, num('per', 100)), YT_POLL = Math.max(5, num('ytpoll', 10));
 const SHOW_CHEER = Q.get('cheer') !== '0', SOUND = Q.get('sound') !== '0';
+const ARRIVE = Math.max(0, num('arrive', 0)), SHOW_PROPS = Q.get('props') !== '0';
 const SHOW_SLED = Q.get('sled') !== '0';
 const PHONE = Q.get('phone') === '1';
 const KEY = 'reindeer-sleigh-v2';
@@ -184,6 +187,33 @@ function interp(t) {
   return { lat: deg(Math.atan2(z, Math.hypot(x, y))), lon: deg(Math.atan2(y, x)) };
 }
 
+/* ----- 縮小版與沿途地區 ----- */
+const TOUR = ARRIVE > 0 && !AUTO;
+const stride = TOUR ? TOTAL * 1000 / ARRIVE : STRIDE;   // 一步算幾公尺
+const KM_SCALE = stride / STRIDE;                        // 里程比實際走的放大幾倍（雪景還是照實際走路的速度捲）
+// km＝離羅瓦涅米幾公里開始算這一區。是用國界資料沿這條直線量出來的；props 裡 doll／ger／boba 是用畫的
+const REGIONS = [
+  { km: 0,    name: '芬蘭・拉普蘭', props: ['🎅', '🦌', '☃️'] },
+  { km: 156,  name: '俄羅斯・科拉半島', note: '過第一個國界了', props: ['doll', '🐻', '⛪'] },
+  { km: 676,  name: '白海', note: '海面結冰了，雪橇直接滑過去', sea: true, props: ['🐳', '🐟', '🧊'] },
+  { km: 856,  name: '俄羅斯・極地凍原', note: '這一帶真的有人在養馴鹿', props: ['🦌', '🐺', 'doll'] },
+  { km: 1450, name: '烏拉山', note: '翻過這座山，就從歐洲進到亞洲', props: ['🏔️', '🌲', '🐻'] },
+  { km: 1750, name: '西伯利亞・鄂畢河', note: '接下來一千多公里都是森林和沼澤', props: ['🌲', '🐺', 'doll', '🐻'] },
+  { km: 3300, name: '西伯利亞・葉尼塞河', note: '在克拉斯諾亞爾斯克附近穿過西伯利亞鐵路', props: ['🚂', '🌲', 'doll'] },
+  { km: 3800, name: '薩彥嶺', note: '翻過去就是蒙古', props: ['🏔️', '🌲', '🐺'] },
+  { km: 4172, name: '蒙古・庫蘇古爾湖', note: '第二個國界', props: ['ger', '🐎', '🐟'] },
+  { km: 4500, name: '蒙古草原', props: ['ger', '🐎', '🐑', '🦅'] },
+  { km: 5000, name: '蒙古・戈壁沙漠', note: '雪橇開始磨沙子了', props: ['🐫', 'ger', '🦅'] },
+  { km: 5472, name: '中國・內蒙古', note: '第三個國界，等一下第一次過黃河', props: ['🐑', '🐎', '🌾'] },
+  { km: 5850, name: '中國・山西', note: '翻過萬里長城', props: ['🍜', '🏮', '🧱'] },
+  { km: 6330, name: '中國・河南', note: '在開封旁邊第二次過黃河', props: ['🏮', '🐉', '🥟'] },
+  { km: 6680, name: '中國・安徽', note: '在安慶附近過長江', props: ['🍵', '🎋', '🐟'] },
+  { km: 7150, name: '中國・武夷山到福州', note: '最後一段陸地', props: ['🍵', '🎋', '🏮'] },
+  { km: 7524, name: '台灣海峽', note: '雪橇下水，剩最後兩百多公里', sea: true, props: ['🌊', '🐬', '⛵'] },
+  { km: 7748, name: '台灣', note: '上岸！', props: ['boba', '🍍', '🥭', '🏮'] },
+];
+function regionIdx(k) { let i = 0; while (i + 1 < REGIONS.length && k >= REGIONS[i + 1].km) i++; return i; }
+
 /* ----- 存檔 ----- */
 let km = 0, steps = 0, room = '';
 const donors = Object.create(null);   // 名字 → 贊助的衝刺秒數
@@ -201,17 +231,20 @@ save();
 /* ----- 步數與衝刺 ----- */
 let log = [], sprintLeft = 0, sprintSteps = 0, sprintEndAt = -1e9, sprintEndSteps = 0, vS = 0, v60 = 0;
 let cad = 0, sprintCad = 0, sprintEndCad = 0, lastStepAt = performance.now();
-const MILES = [0.1, 0.25, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 21.0975, 30, 42.195, 50, 100];
+const TOUR_MILES = [[.25, '已經走了四分之一！'], [.5, '走到一半了！'], [.75, '走完四分之三，快到了！']];
+const MILES = TOUR ? TOUR_MILES.map(a => a[0] * TOTAL) : [0.1, 0.25, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 21.0975, 30, 42.195, 50, 100];
 let mileIdx = MILES.findIndex(m => m > km + 1e-9);
+let regIdx = regionIdx(km), arrivedAt = 0;
 function addSteps(n) {
   if (n <= 0 || km >= TOTAL) return;
-  const d = n * STRIDE * (sprintLeft > 0 ? BOOST : 1) / 1000;
+  const d = n * stride * (sprintLeft > 0 ? BOOST : 1) / 1000;
   km = Math.min(TOTAL, km + d); steps += n;
   if (sprintLeft > 0) sprintSteps += n;
   lastStepAt = performance.now();
   log.push({ at: lastStepAt, d, c: Math.min(n, 6) });
   while (mileIdx >= 0 && mileIdx < MILES.length && km >= MILES[mileIdx]) {
     const m = MILES[mileIdx++];
+    if (TOUR) { toast(TOUR_MILES[mileIdx - 1][1], '#bff5d2'); ding(); continue; }
     const name = m === 42.195 ? '一場全馬的距離' : m === 21.0975 ? '一場半馬的距離' : m < 1 ? `${Math.round(m * 1000)} 公尺` : `${m} 公里`;
     toast(`已經走了 ${name}！還剩 ${Math.round(TOTAL - km).toLocaleString('en-US')} 公里`, '#bff5d2'); ding();
   }
@@ -387,14 +420,59 @@ function drawScene(t) {
   off = scroll;
   for (let i = Math.floor(off / SLOT) - 1; i * SLOT - off < W / S + 300; i++) {
     const special = ((i % LOOP) + LOOP) % LOOP === 8;
+    if (SHOW_PROPS) {
+      // 這一格經過雪橇時會在哪個地區：偶數格放當地的東西，海上不長樹
+      const sx = i * SLOT + 110 - off, r = REGIONS[regionIdx(km + (sx - W / S * .17) / UNITS_PER_KM * KM_SCALE)];
+      if (i % 2 === 0 && !special) { drawProp(r.props[Math.floor(rnd(i * 7 + 3) * r.props.length)], sx * S, 896 * S); continue; }
+      if (r.sea && !special) continue;
+    }
     if (special || rnd(i * 5 + 1) < .5) drawPine((i * SLOT + rnd(i + 9) * 220 - off) * S, 900 * S, (special ? 330 : 210 + rnd(i + 60) * 130) * S, special);
   }
   hills(1, 900, 8, '#eef4ff');
   g.strokeStyle = 'rgba(150,175,215,.55)'; g.lineWidth = 3 * S;
   [972, 992].forEach(y => { g.beginPath(); g.moveTo(0, y * S); g.lineTo(.2 * W, y * S); g.stroke(); });
 }
+/* ----- 路邊各地的東西 ----- */
+const EMOJI_FONT = '"Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",sans-serif';
+function drawProp(kind, x, base) {
+  g.fillStyle = 'rgba(120,145,190,.35)'; g.beginPath(); g.ellipse(x, base, 62 * S, 9 * S, 0, 0, 7); g.fill();   // 影子
+  if (kind === 'doll') return drawDoll(x, base, 150 * S);
+  if (kind === 'ger') return drawGer(x, base, 110 * S);
+  if (kind === 'boba') return drawBoba(x, base, 165 * S);
+  g.font = `${118 * S}px ${EMOJI_FONT}`; g.textAlign = 'center'; g.textBaseline = 'bottom'; g.fillStyle = '#fff';
+  g.fillText(kind, x, base + 2 * S);
+}
+function drawDoll(x, base, h) {   // 俄羅斯娃娃
+  const w = h * .62, dot = (dx, dy, r, c) => { g.fillStyle = c; g.beginPath(); g.arc(x + dx * w, base - dy * h, r * w, 0, 7); g.fill(); };
+  g.fillStyle = '#c8232c';
+  g.beginPath(); g.ellipse(x, base - h * .36, w * .5, h * .36, 0, 0, 7); g.fill();
+  g.beginPath(); g.ellipse(x, base - h * .74, w * .37, h * .26, 0, 0, 7); g.fill();
+  g.fillStyle = '#ffd94a'; g.beginPath(); g.ellipse(x, base - h * .3, w * .3, h * .22, 0, 0, 7); g.fill();   // 圍裙
+  dot(0, .34, .11, '#c8232c'); dot(0, .34, .045, '#ffd94a'); dot(-.13, .22, .06, '#2e7d4f'); dot(.13, .22, .06, '#2e7d4f');
+  dot(0, .74, .26, '#ffe1c4');                                                                              // 臉
+  g.fillStyle = '#5a3420'; g.beginPath(); g.arc(x, base - h * .8, w * .22, Math.PI, 0); g.fill();           // 瀏海
+  dot(-.09, .75, .028, '#2b1a12'); dot(.09, .75, .028, '#2b1a12'); dot(-.15, .7, .04, '#ff9a9a'); dot(.15, .7, .04, '#ff9a9a');
+}
+function drawGer(x, base, h) {    // 蒙古包
+  const w = h * 1.55;
+  g.fillStyle = '#e9e3d2'; g.beginPath(); g.moveTo(x - w * .56, base - h * .5); g.quadraticCurveTo(x, base - h * 1.3, x + w * .56, base - h * .5); g.closePath(); g.fill();
+  g.fillStyle = '#f6f3ea'; g.fillRect(x - w / 2, base - h * .52, w, h * .52);
+  g.fillStyle = '#c0392b'; g.fillRect(x - w / 2, base - h * .52, w, h * .07); g.fillRect(x - h * .13, base - h * .42, h * .26, h * .42);
+  g.fillRect(x - h * .09, base - h * .97, h * .18, h * .07);
+  g.fillStyle = '#ffd94a'; g.fillRect(x - h * .07, base - h * .36, h * .14, h * .3);
+}
+function drawBoba(x, base, h) {   // 珍珠奶茶
+  const tw = h * .52, bw = h * .36;
+  g.strokeStyle = '#ff5a5a'; g.lineWidth = h * .07; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(x + tw * .05, base - h * .5); g.lineTo(x + tw * .3, base - h * 1.08); g.stroke();
+  g.fillStyle = '#e3b98a'; g.beginPath(); g.moveTo(x - tw / 2, base - h * .8); g.lineTo(x + tw / 2, base - h * .8); g.lineTo(x + bw / 2, base); g.lineTo(x - bw / 2, base); g.closePath(); g.fill();
+  g.strokeStyle = '#fff'; g.lineWidth = h * .025; g.stroke();
+  g.fillStyle = '#fff'; g.fillRect(x - tw * .56, base - h * .86, tw * 1.12, h * .08);
+  g.fillStyle = '#3a241a';
+  [[-.3, .08], [0, .07], [.3, .09], [-.16, .2], [.16, .19], [-.02, .3], [.3, .3], [-.3, .31]].forEach(([dx, dy]) => { g.beginPath(); g.arc(x + dx * bw, base - dy * h, h * .045, 0, 7); g.fill(); });
+}
 function drawSled(t) {
-  const bob = Math.min(1, vS / 3) * Math.sin(t * 6) * 1.5, x = W * .17, y = (975 + bob) * S, u = S;
+  const bob = Math.min(1, vS / KM_SCALE / 3) * Math.sin(t * 6) * 1.5, x = W * .17, y = (975 + bob) * S, u = S;
   g.save(); g.translate(x, y);
   g.strokeStyle = '#d8b24a'; g.lineWidth = 7 * u; g.lineCap = 'round';
   g.beginPath(); g.moveTo(-150 * u, 0); g.lineTo(120 * u, 0); g.quadraticCurveTo(165 * u, 0, 160 * u, -44 * u); g.stroke();
@@ -416,7 +494,9 @@ function drawSnow(t) {
 }
 
 /* ----- 里程表、衝刺、狀態 ----- */
-const fmt = n => n.toLocaleString('en-US', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+const DEC = TOUR ? 0 : 3;   // 縮小版一步就是一公里上下，小數沒意義
+const fmt = n => n.toLocaleString('en-US', { minimumFractionDigits: DEC, maximumFractionDigits: DEC });
+const hhmm = d => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 function drawHud(pos) {
   const x = 36 * S, y = 36 * S, w = 640 * S, h = 328 * S, left = TOTAL - km, done = left <= 0;
   roundRect(x, y, w, h, 18 * S); g.fillStyle = 'rgba(6,13,36,.72)'; g.fill(); g.strokeStyle = 'rgba(255,255,255,.35)'; g.lineWidth = 2 * S; g.stroke();
@@ -432,11 +512,13 @@ function drawHud(pos) {
   else if (v60 > 0.05) {
     const hrs = left / v60, d = new Date(Date.now() + hrs * 3600e3);
     const span = hrs >= 48 ? `${Math.round(hrs / 24).toLocaleString('en-US')} 天` : `${Math.max(1, Math.round(hrs))} 小時`;
-    eta = `預計抵達 ${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}（不吃不睡再走 ${span}）`;
+    if (hrs < 20) eta = `照現在的速度　${d.getDate() === new Date().getDate() ? '今天' : '明天'} ${hhmm(d)} 抵達`;
+    else eta = `預計抵達 ${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}（不吃不睡再走 ${span}）`;
   }
-  g.fillText(`時速 ${vS.toFixed(1)} km/h　步頻 ${Math.round(cad)} 步/分`, x + 28 * S, y + 234 * S);
+  const spd = vS >= 100 ? Math.round(vS).toLocaleString('en-US') : vS.toFixed(1);
+  g.fillText(`時速 ${spd} km/h　步頻 ${Math.round(cad)} 步/分`, x + 28 * S, y + 234 * S);
   g.fillText(eta, x + 28 * S, y + 270 * S);
-  g.fillText(`目前位置 ${Math.abs(pos.lat).toFixed(4)}°${pos.lat >= 0 ? 'N' : 'S'}　${Math.abs(pos.lon).toFixed(4)}°${pos.lon >= 0 ? 'E' : 'W'}`, x + 28 * S, y + 306 * S);
+  g.fillText(`現在在 ${REGIONS[regIdx].name}　${Math.abs(pos.lat).toFixed(2)}°${pos.lat >= 0 ? 'N' : 'S'}　${Math.abs(pos.lon).toFixed(2)}°${pos.lon >= 0 ? 'E' : 'W'}`, x + 28 * S, y + 306 * S);
 }
 const clip = (s, n) => { const a = Array.from(String(s || '')); return a.length > n ? a.slice(0, n).join('') + '…' : a.join(''); };
 const dur = ms => { const s = Math.floor(ms / 1000); return s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分 ${String(s % 60).padStart(2, '0')} 秒`; };
@@ -524,6 +606,26 @@ function drawCheers(now) {
     const x = c.x * W, y = (1010 - p * 280) * S;
     g.strokeText(c.text, x, y); g.fillStyle = '#fff'; g.fillText(c.text, x, y);
   });
+  g.globalAlpha = 1;
+}
+
+/* ----- 抵達台灣 ----- */
+const CONFETTI = ['#ff5a5a', '#ffd94a', '#4ade80', '#7cc4ff', '#fff'];
+function drawArrival(now, t) {
+  const age = now - arrivedAt;
+  if (!arrivedAt || age > 45000) return;
+  const a = Math.min(1, age / 400, (45000 - age) / 2000);
+  g.globalAlpha = Math.max(0, a);
+  for (let i = 0; i < 150; i++) {
+    const x = (rnd(i + 5) + Math.sin(t * .8 + i) * .02) * W, y = ((rnd(i + 60) + t * (.12 + rnd(i + 99) * .18)) % 1) * H;
+    g.save(); g.translate(x, y); g.rotate(t * 3 * (rnd(i + 7) - .5) + i); g.fillStyle = CONFETTI[i % CONFETTI.length]; g.fillRect(-6 * S, -10 * S, 12 * S, 20 * S); g.restore();
+  }
+  g.textAlign = 'center'; g.textBaseline = 'alphabetic'; g.lineJoin = 'round';
+  g.font = `900 ${150 * S}px ${FONT}`; g.lineWidth = 16 * S; g.strokeStyle = '#7a0f18';
+  g.strokeText('抵達台灣！', W / 2, 500 * S); g.fillStyle = '#ffd94a'; g.fillText('抵達台灣！', W / 2, 500 * S);
+  g.font = `700 ${44 * S}px ${FONT}`; g.lineWidth = 8 * S; g.strokeStyle = '#0b1430';
+  const sub = `${Math.round(TOTAL).toLocaleString('en-US')} 公里　總共 ${steps.toLocaleString('en-US')} 步　聖誕快樂`;
+  g.strokeText(sub, W / 2, 580 * S); g.fillStyle = '#fff'; g.fillText(sub, W / 2, 580 * S);
   g.globalAlpha = 1;
 }
 
@@ -669,16 +771,22 @@ function frame(now) {
     cad += (n6 * 10 - cad) * Math.min(1, dt * 2); if (cad < 0.5) cad = 0;   // 步頻：最近 6 秒的步數換算成每分鐘
     if (sprintLeft > 0) sprintCad = Math.max(sprintCad, cad);
   }
-  scroll += vS / 3600 * UNITS_PER_KM * Math.min(dt, .1);
+  scroll += vS / KM_SCALE / 3600 * UNITS_PER_KM * Math.min(dt, .1);
+  const ri = regionIdx(km);
+  if (ri !== regIdx) {
+    if (ri > regIdx) { const r = REGIONS[ri]; toast(`進入　${r.name}`, '#ffe9a8'); if (r.note) toast(r.note); ding(); }
+    regIdx = ri;
+  }
+  if (km >= TOTAL && !arrivedAt) { arrivedAt = now; toasts = []; bells(12); }   // 抵達的大字出來時，把還沒消失的提示清掉
   if (sprintLeft > 0) { sprintLeft -= dt; if (sprintLeft <= 0) { sprintLeft = 0; sprintEndAt = now; sprintEndSteps = sprintSteps; sprintEndCad = sprintCad; } }
   if (now - saved > 3000) { saved = now; save(); }
   const pos = interp(km / TOTAL);
   drawScene(t); if (SHOW_SLED) drawSled(t); drawSnow(t); drawCheers(now);
-  drawHud(pos); drawMap(pos, now); drawDonors(); drawSprint(now); drawToasts(now); drawStatus();
+  drawHud(pos); drawMap(pos, now); drawDonors(); drawSprint(now); drawToasts(now); drawArrival(now, t); drawStatus();
   if (!setupDone) drawSetup();
   requestAnimationFrame(frame);
 }
-window.__sleigh = { addSteps, addSprint, toast, cheer, ytHandle, ytLoop, state: () => ({ km, steps, sprintLeft, sensorOn, room, cad, donors, ytOn, ytMsg, cheerCount }) };
+window.__sleigh = { addSteps, addSprint, toast, cheer, ytHandle, ytLoop, REGIONS, state: () => ({ km, steps, sprintLeft, sensorOn, room, cad, donors, ytOn, ytMsg, cheerCount, region: REGIONS[regIdx].name, stride, total: TOTAL }) };
 resize(); requestAnimationFrame(frame);
 }
 
