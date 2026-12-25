@@ -12,6 +12,8 @@
   #phone p { color: #cfdcff; font-size: 15px; line-height: 1.6; }
   #phone button { display: block; width: 100%; margin: 14px 0; padding: 22px; font-size: 20px; font-weight: 700; border: 0; border-radius: 16px; background: #ff5a5a; color: #fff; font-family: inherit; }
   #phone button.alt { background: #33477d; }
+  #phone .row { display: flex; gap: 10px; }
+  #phone .row button { margin: 0; padding: 18px 4px; font-size: 18px; }
   #count, #lcount { font-size: 110px; font-weight: 800; line-height: 1.1; }
   #sens { width: 100%; }
   #lock { position: fixed; inset: 0; background: #000; color: #555; display: flex; flex-direction: column; align-items: center; justify-content: center; }
@@ -38,6 +40,8 @@
   </div>
   <div id="remote" hidden>
     <button id="bSprint">＋衝刺</button>
+    <div class="row"><button class="alt" data-n="3"></button><button class="alt" data-n="5"></button><button class="alt" data-n="10"></button></div>
+    <button id="bUndo" class="alt">按錯了，扣回一次</button>
     <p id="rstate"></p>
   </div>
   <div id="lock" hidden><div id="lcount">0</div><p>長按 2 秒解鎖</p></div>
@@ -57,10 +61,18 @@
    ?sled=0      不畫雪橇
    ?setup=0     不顯示手機連線畫面
    ?reset=1     里程歸零，從芬蘭重新出發
+   ?yt=直播網址或影片ID&ytkey=金鑰
+                YouTube 超級留言／超級貼圖自動加衝刺。金鑰帶一次就會記在這台電腦，之後網址可以不帶
+   ?per=100     台幣幾元換一次衝刺，預設 100（外幣用大約的匯率換算）
+   ?ytpoll=10   幾秒問一次 YouTube，預設 10（免費額度一天大約 2000 次）
+   ?cheer=0     聊天室有人喊加油時不要飄字
+   ?sound=0     不要鈴鐺聲
    鍵盤：空白鍵＝加一次衝刺，→ 鍵＝走一步（測試用） */
 const Q = new URLSearchParams(location.search);
 const num = (k, d) => { const v = parseFloat(Q.get(k)); return isFinite(v) ? v : d; };
 const STRIDE = num('stride', 0.7), SPRINT_SEC = num('sprint', 10), BOOST = num('boost', 3), AUTO = num('auto', 0);
+const PER = Math.max(1, num('per', 100)), YT_POLL = Math.max(5, num('ytpoll', 10));
+const SHOW_CHEER = Q.get('cheer') !== '0', SOUND = Q.get('sound') !== '0';
 const SHOW_SLED = Q.get('sled') !== '0';
 const PHONE = Q.get('phone') === '1';
 const KEY = 'reindeer-sleigh-v2';
@@ -84,7 +96,7 @@ function runPhone() {
   document.getElementById('c').hidden = true; $('phone').hidden = false;
   const room = (Q.get('room') || '').trim();
   const sid = Math.random().toString(36).slice(2, 10);
-  let peer = null, conn = null, role = null, steps = 0;
+  let peer = null, conn = null, role = null, steps = 0, sec = SPRINT_SEC;
   const stat = s => { $('pstat').textContent = s; };
   if (!room) { stat('網址裡沒有連線代碼，請重新掃電腦畫面上的 QR code。'); $('choose').hidden = true; return; }
   if (!hasPeer) { stat('連線元件載入失敗，請確認手機有網路後重新整理。'); return; }
@@ -103,7 +115,11 @@ function runPhone() {
     if (conn && conn.open) return;
     conn = peer.connect('sleigh-' + room, { reliable: true });
     conn.on('open', () => { stat('已連上電腦'); send({ t: 'hello', role }); if (role === 'sensor') send({ t: 'steps', n: steps, sid }); });
-    conn.on('data', d => { if (d && d.t === 'state') $('rstate').textContent = d.sprint > 0 ? `衝刺剩 ${d.sprint.toFixed(0)} 秒` : `目前沒有衝刺　已走 ${d.steps} 步`; });
+    conn.on('data', d => {
+      if (!d || d.t !== 'state') return;
+      if (d.sec && d.sec !== sec) setSec(d.sec);
+      $('rstate').textContent = d.sprint > 0 ? `衝刺剩 ${d.sprint.toFixed(0)} 秒` : `目前沒有衝刺　已走 ${d.steps} 步`;
+    });
     conn.on('close', () => { stat('斷線了，重試中…'); retry(); });
   }
   let timer = 0;
@@ -131,8 +147,12 @@ function runPhone() {
     setTimeout(() => { if (!got) stat('這支手機沒有送出動作資料。網頁必須是 https 開頭才行。'); }, 3000);
   };
   $('bRemote').onclick = () => { role = 'remote'; $('choose').hidden = true; $('remote').hidden = false; send({ t: 'hello', role }); };
-  $('bSprint').textContent = `＋${SPRINT_SEC} 秒衝刺`;
-  $('bSprint').onclick = () => send({ t: 'sprint' });
+  const multi = document.querySelectorAll('#remote [data-n]');
+  function setSec(s) { sec = s; $('bSprint').textContent = `＋${sec} 秒衝刺`; multi.forEach(b => { b.textContent = `＋${sec * b.dataset.n} 秒`; }); }
+  setSec(SPRINT_SEC);
+  $('bSprint').onclick = () => send({ t: 'sprint', n: 1 });
+  multi.forEach(b => { b.onclick = () => send({ t: 'sprint', n: +b.dataset.n }); });
+  $('bUndo').onclick = () => send({ t: 'sprint', n: -1 });
 
   let hold = 0;
   $('bLock').onclick = () => { $('lock').hidden = false; };
@@ -166,28 +186,48 @@ function interp(t) {
 
 /* ----- 存檔 ----- */
 let km = 0, steps = 0, room = '';
+const donors = Object.create(null);   // 名字 → 贊助的衝刺秒數
 try {
   if (Q.get('reset') === '1') { const o = JSON.parse(localStorage.getItem(KEY) || '{}'); localStorage.setItem(KEY, JSON.stringify({ room: o.room })); }
   const o = JSON.parse(localStorage.getItem(KEY) || '{}');
   km = +o.km || 0; steps = +o.steps || 0; room = o.room || '';
+  if (o.donors && typeof o.donors === 'object') Object.keys(o.donors).forEach(k => { if (+o.donors[k] > 0) donors[k] = +o.donors[k]; });
 } catch (e) {}
 if (!room) room = Array.from({ length: 8 }, () => 'abcdefghjkmnpqrstuvwxyz23456789'[Math.floor(Math.random() * 31)]).join('');
 km = Math.min(Math.max(km, 0), TOTAL);
-const save = () => { try { localStorage.setItem(KEY, JSON.stringify({ km, steps, room })); } catch (e) {} };
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify({ km, steps, room, donors })); } catch (e) {} };
 save();
 
 /* ----- 步數與衝刺 ----- */
 let log = [], sprintLeft = 0, sprintSteps = 0, sprintEndAt = -1e9, sprintEndSteps = 0, vS = 0, v60 = 0;
+let cad = 0, sprintCad = 0, sprintEndCad = 0, lastStepAt = performance.now();
+const MILES = [0.1, 0.25, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 21.0975, 30, 42.195, 50, 100];
+let mileIdx = MILES.findIndex(m => m > km + 1e-9);
 function addSteps(n) {
   if (n <= 0 || km >= TOTAL) return;
   const d = n * STRIDE * (sprintLeft > 0 ? BOOST : 1) / 1000;
   km = Math.min(TOTAL, km + d); steps += n;
   if (sprintLeft > 0) sprintSteps += n;
-  log.push({ at: performance.now(), d });
+  lastStepAt = performance.now();
+  log.push({ at: lastStepAt, d, c: Math.min(n, 6) });
+  while (mileIdx >= 0 && mileIdx < MILES.length && km >= MILES[mileIdx]) {
+    const m = MILES[mileIdx++];
+    const name = m === 42.195 ? '一場全馬的距離' : m === 21.0975 ? '一場半馬的距離' : m < 1 ? `${Math.round(m * 1000)} 公尺` : `${m} 公里`;
+    toast(`已經走了 ${name}！還剩 ${Math.round(TOTAL - km).toLocaleString('en-US')} 公里`, '#bff5d2'); ding();
+  }
 }
-function addSprint() { if (sprintLeft <= 0) sprintSteps = 0; sprintLeft += SPRINT_SEC; }
+// units：加幾次衝刺（可以是負的，用來扣回按錯的）；who：贊助的人，會進贊助榜
+function addSprint(units = 1, who = '') {
+  units = Math.max(-100, Math.min(1000, Math.round(+units) || 0));
+  if (!units) return;
+  if (units < 0) { sprintLeft = Math.max(0, sprintLeft + units * SPRINT_SEC); return; }
+  if (sprintLeft <= 0) { sprintSteps = 0; sprintCad = 0; }
+  sprintLeft += units * SPRINT_SEC;
+  if (who) donors[who] = (donors[who] || 0) + units * SPRINT_SEC;
+  bells();
+}
 addEventListener('keydown', e => {
-  if (e.code === 'Space') { e.preventDefault(); addSprint(); }
+  if (e.code === 'Space') { e.preventDefault(); addSprint(1); }
   else if (e.code === 'ArrowRight') addSteps(1);
   else if (e.code === 'KeyH') setupDone = true;
 });
@@ -196,11 +236,16 @@ addEventListener('keydown', e => {
 let setupDone = Q.get('setup') === '0' || AUTO > 0, sensorOn = 0, netMsg = '', conns = [];
 const lastBySid = {};
 const phoneUrl = location.protocol === 'file:' ? '' : location.origin + location.pathname + '?phone=1&room=' + room + (Q.get('broker') ? '&broker=' + Q.get('broker') : '');
-if (hasPeer && !AUTO) {
+function startPeer() {
   const peer = new Peer('sleigh-' + room, peerOpts());
   peer.on('open', () => { netMsg = ''; });
   peer.on('disconnected', () => setTimeout(() => { if (!peer.destroyed) peer.reconnect(); }, 2500));
-  peer.on('error', e => { netMsg = e.type === 'unavailable-id' ? '這個頁面好像開了兩份，請只留一份' : '連線服務暫時連不上'; });
+  peer.on('error', e => {
+    if (e.type !== 'unavailable-id') { netMsg = '連線服務暫時連不上'; return; }
+    // 重新整理時舊的那份可能還沒斷乾淨，隔幾秒再試，不要卡死
+    netMsg = '這個頁面好像開了兩份，請只留一份';
+    setTimeout(() => { try { peer.destroy(); } catch (x) {} startPeer(); }, 5000);
+  });
   peer.on('connection', c => {
     conns.push(c);
     c.on('data', d => {
@@ -211,14 +256,17 @@ if (hasPeer && !AUTO) {
         const prev = lastBySid[d.sid] || 0, delta = d.n - prev;
         lastBySid[d.sid] = Math.max(prev, d.n);
         if (delta > 0) addSteps(Math.min(delta, 200));
-      } else if (d.t === 'sprint') addSprint();
+      } else if (d.t === 'sprint') addSprint(d.n == null ? 1 : d.n);
     });
     c.on('close', () => { conns = conns.filter(x => x !== c); });
   });
+}
+if (hasPeer && !AUTO) {
+  startPeer();
   setInterval(() => {
     const now = performance.now();
     sensorOn = conns.some(c => c.open && c.role === 'sensor' && now - (c.seen || 0) < 4000) ? 1 : 0;
-    conns.forEach(c => { if (c.open) c.send({ t: 'state', sprint: Math.max(0, sprintLeft), steps, km }); });
+    conns.forEach(c => { if (c.open) c.send({ t: 'state', sprint: Math.max(0, sprintLeft), steps, km, sec: SPRINT_SEC }); });
   }, 500);
 } else if (!hasPeer && !AUTO) netMsg = '連線元件載入失敗（沒有網路？）';
 
@@ -233,7 +281,7 @@ function resize() {
   S = H / 1080; buildMap();
 }
 addEventListener('resize', resize);
-cv.addEventListener('click', () => { setupDone = true; });
+cv.addEventListener('click', () => { setupDone = true; audio(); });
 
 if (phoneUrl && typeof qrcode !== 'undefined') {
   try {
@@ -370,7 +418,7 @@ function drawSnow(t) {
 /* ----- 里程表、衝刺、狀態 ----- */
 const fmt = n => n.toLocaleString('en-US', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
 function drawHud(pos) {
-  const x = 36 * S, y = 36 * S, w = 640 * S, h = 292 * S, left = TOTAL - km, done = left <= 0;
+  const x = 36 * S, y = 36 * S, w = 640 * S, h = 328 * S, left = TOTAL - km, done = left <= 0;
   roundRect(x, y, w, h, 18 * S); g.fillStyle = 'rgba(6,13,36,.72)'; g.fill(); g.strokeStyle = 'rgba(255,255,255,.35)'; g.lineWidth = 2 * S; g.stroke();
   g.textAlign = 'left'; g.textBaseline = 'alphabetic'; g.fillStyle = '#cfdcff';
   g.font = `600 ${26 * S}px ${FONT}`; g.fillText(`${FROM.name} → ${TO.name}`, x + 28 * S, y + 50 * S);
@@ -381,10 +429,17 @@ function drawHud(pos) {
   g.fillText(AUTO ? `已前進 ${fmt(km)} km` : `已前進 ${fmt(km)} km　${steps.toLocaleString('en-US')} 步`, x + 28 * S, y + 198 * S);
   let eta = '預計抵達　站著不會到';
   if (done) eta = '辛苦了';
-  else if (v60 > 0.05) { const d = new Date(Date.now() + left / v60 * 3600e3); eta = `預計抵達 ${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`; }
-  g.fillText(`時速 ${vS.toFixed(1)} km/h　${eta}`, x + 28 * S, y + 234 * S);
-  g.fillText(`目前位置 ${Math.abs(pos.lat).toFixed(4)}°${pos.lat >= 0 ? 'N' : 'S'}　${Math.abs(pos.lon).toFixed(4)}°${pos.lon >= 0 ? 'E' : 'W'}`, x + 28 * S, y + 270 * S);
+  else if (v60 > 0.05) {
+    const hrs = left / v60, d = new Date(Date.now() + hrs * 3600e3);
+    const span = hrs >= 48 ? `${Math.round(hrs / 24).toLocaleString('en-US')} 天` : `${Math.max(1, Math.round(hrs))} 小時`;
+    eta = `預計抵達 ${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}（不吃不睡再走 ${span}）`;
+  }
+  g.fillText(`時速 ${vS.toFixed(1)} km/h　步頻 ${Math.round(cad)} 步/分`, x + 28 * S, y + 234 * S);
+  g.fillText(eta, x + 28 * S, y + 270 * S);
+  g.fillText(`目前位置 ${Math.abs(pos.lat).toFixed(4)}°${pos.lat >= 0 ? 'N' : 'S'}　${Math.abs(pos.lon).toFixed(4)}°${pos.lon >= 0 ? 'E' : 'W'}`, x + 28 * S, y + 306 * S);
 }
+const clip = (s, n) => { const a = Array.from(String(s || '')); return a.length > n ? a.slice(0, n).join('') + '…' : a.join(''); };
+const dur = ms => { const s = Math.floor(ms / 1000); return s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分 ${String(s % 60).padStart(2, '0')} 秒`; };
 function drawSprint(now) {
   const cx = (676 + (W / S - MAP.w - MAP.m)) / 2 * S;
   g.textAlign = 'center'; g.textBaseline = 'alphabetic';
@@ -397,19 +452,191 @@ function drawSprint(now) {
     const txt = `衝刺！${sprintLeft.toFixed(1)}`;
     g.strokeText(txt, cx, 160 * S); g.fillStyle = '#fff'; g.fillText(txt, cx, 160 * S);
     g.font = `700 ${30 * S}px ${FONT}`; g.lineWidth = 6 * S;
-    const sub = `距離 ×${BOOST}　這次跑了 ${sprintSteps} 步`;
+    const sub = sensorOn && now - lastStepAt > 3000 ? `距離 ×${BOOST}　麋鹿還沒起跑！` : `距離 ×${BOOST}　這次跑了 ${sprintSteps} 步`;
     g.strokeText(sub, cx, 214 * S); g.fillStyle = '#ffe9a8'; g.fillText(sub, cx, 214 * S);
   } else if (now - sprintEndAt < 5000) {
     g.font = `800 ${52 * S}px ${FONT}`; g.lineWidth = 8 * S; g.strokeStyle = '#0b1430'; g.lineJoin = 'round';
     const txt = `衝刺結束　${sprintEndSteps} 步`;
     g.strokeText(txt, cx, 150 * S); g.fillStyle = '#fff'; g.fillText(txt, cx, 150 * S);
+    if (sprintEndCad >= 30) {
+      g.font = `700 ${30 * S}px ${FONT}`; g.lineWidth = 6 * S;
+      const sub = `最高步頻 ${Math.round(sprintEndCad)} 步/分`;
+      g.strokeText(sub, cx, 200 * S); g.fillStyle = '#ffe9a8'; g.fillText(sub, cx, 200 * S);
+    }
+  } else if (sensorOn && !AUTO && km < TOTAL && now - lastStepAt > 15000) {
+    g.font = `700 ${40 * S}px ${FONT}`; g.lineWidth = 7 * S; g.strokeStyle = '#0b1430'; g.lineJoin = 'round';
+    const txt = `麋鹿休息中　已停 ${dur(now - lastStepAt)}`;
+    g.strokeText(txt, cx, 150 * S); g.fillStyle = '#cfdcff'; g.fillText(txt, cx, 150 * S);
   }
 }
 function drawStatus() {
-  if (AUTO) return;
   g.textAlign = 'left'; g.textBaseline = 'middle'; g.font = `500 ${20 * S}px ${FONT}`;
-  g.beginPath(); g.arc(48 * S, 1046 * S, 7 * S, 0, 7); g.fillStyle = sensorOn ? '#4ade80' : '#94a3b8'; g.fill();
-  g.fillStyle = 'rgba(40,55,90,.85)'; g.fillText(netMsg || (sensorOn ? '手機感應中' : '手機未連線'), 64 * S, 1047 * S);
+  let x = 48 * S;
+  const item = (on, text) => {
+    g.beginPath(); g.arc(x, 1046 * S, 7 * S, 0, 7); g.fillStyle = on ? '#4ade80' : '#94a3b8'; g.fill();
+    g.fillStyle = 'rgba(40,55,90,.85)'; g.fillText(text, x + 16 * S, 1047 * S);
+    x += g.measureText(text).width + 52 * S;
+  };
+  if (!AUTO) item(sensorOn, netMsg || (sensorOn ? '手機感應中' : '手機未連線'));
+  if (ytWanted) item(ytOn, ytMsg || `YouTube 聊天室已連上${cheerCount ? `　加油 ×${cheerCount}` : ''}`);
+}
+
+/* ----- 提示、贊助榜、加油飄字 ----- */
+let toasts = [], cheers = [], cheerCount = 0;
+function toast(text, color) { toasts.push({ text, color: color || '#fff', at: 0 }); if (toasts.length > 12) toasts.shift(); }
+function drawToasts(now) {
+  const cx = (676 + (W / S - MAP.w - MAP.m)) / 2 * S;
+  toasts = toasts.filter(o => !o.at || now - o.at < 6000);
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.font = `700 ${28 * S}px ${FONT}`;
+  toasts.slice(0, 3).forEach((o, i) => {
+    if (!o.at) o.at = now;
+    const age = now - o.at, a = Math.min(1, age / 250, (6000 - age) / 500), w = g.measureText(o.text).width + 48 * S, y = (268 + i * 58) * S;
+    g.globalAlpha = Math.max(0, a);
+    roundRect(cx - w / 2, y - 24 * S, w, 48 * S, 24 * S); g.fillStyle = 'rgba(6,13,36,.82)'; g.fill();
+    g.fillStyle = o.color; g.fillText(o.text, cx, y + 1 * S);
+  });
+  g.globalAlpha = 1;
+}
+function drawDonors() {
+  const top = Object.keys(donors).map(k => [k, donors[k]]).sort((a, b) => b[1] - a[1]).slice(0, 3);
+  if (!top.length) return;
+  const w = MAP.w * S, x = W - w - MAP.m * S, y = (MAP.m + MAP.h + 14) * S, h = (56 + top.length * 36) * S;
+  roundRect(x, y, w, h, 18 * S); g.fillStyle = 'rgba(6,13,36,.72)'; g.fill(); g.strokeStyle = 'rgba(255,255,255,.35)'; g.lineWidth = 2 * S; g.stroke();
+  g.textBaseline = 'alphabetic'; g.textAlign = 'left'; g.fillStyle = '#ffe9a8'; g.font = `700 ${22 * S}px ${FONT}`;
+  g.fillText('衝刺贊助榜', x + 22 * S, y + 36 * S);
+  g.font = `500 ${22 * S}px ${FONT}`;
+  top.forEach(([name, sec], i) => {
+    const yy = y + (72 + i * 36) * S;
+    g.textAlign = 'left'; g.fillStyle = '#fff'; g.fillText(`${i + 1}. ${clip(name, 12)}`, x + 22 * S, yy);
+    g.textAlign = 'right'; g.fillStyle = '#cfdcff'; g.fillText(`+${Math.round(sec)} 秒`, x + w - 22 * S, yy);
+  });
+}
+function cheer(who) {
+  cheerCount++;
+  if (SHOW_CHEER && cheers.length < 14) cheers.push({ text: `${who}　加油！`, x: .32 + (cheerCount * .382 % 1) * .52, at: performance.now() + cheers.length * 700 });   // 左右錯開、一個一個冒出來
+}
+function drawCheers(now) {
+  cheers = cheers.filter(c => now - c.at < 4500);
+  g.textAlign = 'center'; g.textBaseline = 'alphabetic'; g.font = `700 ${28 * S}px ${FONT}`; g.lineWidth = 6 * S; g.strokeStyle = '#0b1430'; g.lineJoin = 'round';
+  cheers.forEach(c => {
+    const p = (now - c.at) / 4500; if (p < 0) return;
+    g.globalAlpha = Math.max(0, Math.min(1, p * 10, (1 - p) * 2.5));
+    const x = c.x * W, y = (1010 - p * 280) * S;
+    g.strokeText(c.text, x, y); g.fillStyle = '#fff'; g.fillText(c.text, x, y);
+  });
+  g.globalAlpha = 1;
+}
+
+/* ----- 鈴鐺聲（OBS 的瀏覽器來源會直接出聲；一般瀏覽器要先點一下畫面）----- */
+let AC = null;
+function audio() {
+  if (!SOUND) return null;
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    if (AC.state === 'suspended') AC.resume();
+    return AC.state === 'running' ? AC : null;
+  } catch (e) { return null; }
+}
+function tone(t, f, vol, len) {
+  const o = AC.createOscillator(), a = AC.createGain();
+  o.type = 'sine'; o.frequency.value = f;
+  a.gain.setValueAtTime(0.0001, t); a.gain.exponentialRampToValueAtTime(vol, t + 0.006); a.gain.exponentialRampToValueAtTime(0.0001, t + len);
+  o.connect(a); a.connect(AC.destination); o.start(t); o.stop(t + len + 0.02);
+}
+function bells(n = 5) {
+  const ac = audio(); if (!ac) return;
+  const t0 = ac.currentTime + 0.02;
+  for (let i = 0; i < n; i++) [2637, 3520, 4186, 5274].forEach((f, k) => tone(t0 + i * 0.14, f * (1 + (i % 2) * 0.02), 0.06 / (k + 1), 0.17));
+}
+function ding() {
+  const ac = audio(); if (!ac) return;
+  const t0 = ac.currentTime + 0.02;
+  [[1319, 0], [1760, 0.14], [2637, 0.28]].forEach(([f, d]) => tone(t0 + d, f, 0.07, 0.5));
+}
+
+/* ----- YouTube 聊天室：超級留言自動加衝刺 ----- */
+// 換成台幣的大約匯率，只用來算「滿幾個 100 元」，不是精確金額
+const RATE = { TWD: 1, USD: 32, JPY: 0.21, HKD: 4.1, CNY: 4.5, EUR: 35, GBP: 41, SGD: 24, MYR: 7.2, KRW: 0.023, AUD: 21, CAD: 23, NZD: 19, PHP: 0.55, THB: 0.93, VND: 0.0013, IDR: 0.002, INR: 0.37, MXN: 1.7, BRL: 5.7, CHF: 37 };
+const CHEER_RE = /加油|衝|跑|がんば|頑張|ファイト|fight|go+\b/i;
+const YT_KEY_STORE = 'reindeer-sleigh-ytkey', YT_SEEN_STORE = 'reindeer-sleigh-ytseen';
+function parseVid(s) {
+  s = (s || '').trim();
+  const m = s.match(/(?:v=|youtu\.be\/|\/live\/|\/video\/|\/embed\/)([\w-]{11})/);
+  return m ? m[1] : (/^[\w-]{11}$/.test(s) ? s : '');
+}
+let ytKey = '';
+try {
+  if (Q.get('ytkey')) {
+    localStorage.setItem(YT_KEY_STORE, Q.get('ytkey'));
+    const u = new URL(location.href); u.searchParams.delete('ytkey'); history.replaceState(null, '', u);   // 金鑰不留在網址列
+  }
+  ytKey = localStorage.getItem(YT_KEY_STORE) || '';
+} catch (e) { ytKey = Q.get('ytkey') || ''; }
+const ytVid = parseVid(Q.get('yt')), ytWanted = !!Q.get('yt');
+let ytOn = 0, ytMsg = '', ytChat = '', ytToken = '', ytFirst = true;
+let ytSeen = { vid: ytVid, ids: [] };
+try { const o = JSON.parse(localStorage.getItem(YT_SEEN_STORE) || '{}'); if (o.vid === ytVid && Array.isArray(o.ids)) { ytSeen = o; ytFirst = false; } } catch (e) {}
+const seenSet = new Set(ytSeen.ids);
+const saveSeen = () => { try { localStorage.setItem(YT_SEEN_STORE, JSON.stringify(ytSeen)); } catch (e) {} };
+// fresh＝這一輪新進來的訊息；不是 fresh 就是剛開頁面時 YouTube 回的舊紀錄
+function ytHandle(it, fresh) {
+  const sn = it.snippet || {}, who = clip((it.authorDetails || {}).displayName || '匿名', 12);
+  const paid = sn.type === 'superChatEvent' ? sn.superChatDetails : sn.type === 'superStickerEvent' ? sn.superStickerDetails : null;
+  if (paid) {
+    if (seenSet.has(it.id)) return;   // 重新整理後不會重複加
+    seenSet.add(it.id); ytSeen.ids.push(it.id); if (ytSeen.ids.length > 600) seenSet.delete(ytSeen.ids.shift());
+    if (!fresh && ytFirst) return;    // 第一次接上這場直播：之前的舊斗內不補算
+    const amt = (+paid.amountMicros || 0) / 1e6, rate = RATE[paid.currency || 'TWD'];
+    const units = rate ? Math.floor(amt * rate / PER + 1e-6) : 1;   // 不認得的幣別算一次
+    const shown = paid.amountDisplayString || '';
+    if (units > 0) { addSprint(units, who); toast(`${who}　${shown}　衝刺 +${units * SPRINT_SEC} 秒`, '#ffe9a8'); }
+    else toast(`謝謝 ${who} 的 ${shown}`);
+  } else if (fresh && sn.type === 'textMessageEvent' && CHEER_RE.test(sn.displayMessage || (sn.textMessageDetails || {}).messageText || '')) cheer(who);
+}
+async function ytGet(path, params) {
+  const r = await fetch('https://www.googleapis.com/youtube/v3/' + path + '?' + new URLSearchParams(Object.assign({}, params, { key: ytKey })));
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const e = new Error((j.error && j.error.message) || ('HTTP ' + r.status));
+    e.status = r.status; e.reason = (j.error && j.error.errors && j.error.errors[0] && j.error.errors[0].reason) || '';
+    throw e;
+  }
+  return j;
+}
+async function ytLoop() {
+  let wait = YT_POLL * 1000;
+  try {
+    if (!ytChat) {
+      const j = await ytGet('videos', { part: 'liveStreamingDetails', id: ytVid });
+      const d = j.items && j.items[0] && j.items[0].liveStreamingDetails;
+      if (!j.items || !j.items.length) { ytMsg = 'YouTube：找不到這支影片（私人影片讀不到）'; wait = 60000; }
+      else if (!d || !d.activeLiveChatId) { ytMsg = 'YouTube：這場的聊天室還沒開'; wait = 30000; }
+      else { ytChat = d.activeLiveChatId; ytMsg = 'YouTube 連線中'; wait = 0; }
+    } else {
+      const p = { liveChatId: ytChat, part: 'snippet,authorDetails' }, fresh = !!ytToken;
+      if (ytToken) p.pageToken = ytToken;
+      const j = await ytGet('liveChat/messages', p);
+      (j.items || []).forEach(it => { try { ytHandle(it, fresh); } catch (e) {} });
+      ytFirst = false; ytToken = j.nextPageToken || ytToken; saveSeen(); save();
+      ytOn = 1; ytMsg = '';
+      wait = Math.max(+j.pollingIntervalMillis || 0, YT_POLL * 1000);
+    }
+  } catch (e) {
+    ytOn = 0; wait = 15000;
+    const r = e.reason || '';
+    if (r === 'quotaExceeded' || r === 'dailyLimitExceeded') { ytMsg = 'YouTube：今天的額度用完了，請改用遙控器'; return; }
+    if (r === 'liveChatEnded') { ytMsg = 'YouTube：聊天室已結束'; return; }
+    if (r === 'keyInvalid' || (e.status === 400 && /API key/i.test(e.message))) { ytMsg = 'YouTube：金鑰不對'; return; }
+    if (r === 'liveChatNotFound' || r === 'liveChatDisabled') { ytChat = ''; ytToken = ''; ytMsg = 'YouTube：聊天室還沒開'; wait = 30000; }
+    else if (e.status === 403) { ytMsg = 'YouTube：金鑰被擋（檢查有沒有開 YouTube Data API、網站限制）'; wait = 60000; }
+    else { if (e.status === 400) ytToken = ''; ytMsg = 'YouTube 暫時連不上，重試中'; }
+  }
+  setTimeout(ytLoop, wait);
+}
+if (ytWanted) {
+  if (!ytVid) ytMsg = 'YouTube：看不懂 yt= 後面的網址';
+  else if (!ytKey) ytMsg = 'YouTube：還沒給金鑰（網址加 &ytkey=…）';
+  else { ytMsg = 'YouTube 連線中'; ytLoop(); }
 }
 function drawSetup() {
   const w = 820 * S, h = 620 * S, x = (W - w) / 2, y = (H - h) / 2;
@@ -436,20 +663,22 @@ function frame(now) {
   if (AUTO && km < TOTAL) { km = Math.min(TOTAL, km + AUTO * dt / 3600); vS = v60 = AUTO; }
   else {
     log = log.filter(e => now - e.at < 60000);
-    let d5 = 0, d60 = 0; log.forEach(e => { d60 += e.d; if (now - e.at < 5000) d5 += e.d; });
+    let d5 = 0, d60 = 0, n6 = 0; log.forEach(e => { d60 += e.d; if (now - e.at < 5000) d5 += e.d; if (now - e.at < 6000) n6 += e.c || 0; });
     v60 = d60 / 60 * 3600; vS += (d5 / 5 * 3600 - vS) * Math.min(1, dt * 2);
     if (vS < 0.01) vS = 0;
+    cad += (n6 * 10 - cad) * Math.min(1, dt * 2); if (cad < 0.5) cad = 0;   // 步頻：最近 6 秒的步數換算成每分鐘
+    if (sprintLeft > 0) sprintCad = Math.max(sprintCad, cad);
   }
   scroll += vS / 3600 * UNITS_PER_KM * Math.min(dt, .1);
-  if (sprintLeft > 0) { sprintLeft -= dt; if (sprintLeft <= 0) { sprintLeft = 0; sprintEndAt = now; sprintEndSteps = sprintSteps; } }
+  if (sprintLeft > 0) { sprintLeft -= dt; if (sprintLeft <= 0) { sprintLeft = 0; sprintEndAt = now; sprintEndSteps = sprintSteps; sprintEndCad = sprintCad; } }
   if (now - saved > 3000) { saved = now; save(); }
   const pos = interp(km / TOTAL);
-  drawScene(t); if (SHOW_SLED) drawSled(t); drawSnow(t);
-  drawHud(pos); drawMap(pos, now); drawSprint(now); drawStatus();
+  drawScene(t); if (SHOW_SLED) drawSled(t); drawSnow(t); drawCheers(now);
+  drawHud(pos); drawMap(pos, now); drawDonors(); drawSprint(now); drawToasts(now); drawStatus();
   if (!setupDone) drawSetup();
   requestAnimationFrame(frame);
 }
-window.__sleigh = { addSteps, addSprint, state: () => ({ km, steps, sprintLeft, sensorOn, room }) };
+window.__sleigh = { addSteps, addSprint, toast, cheer, ytHandle, ytLoop, state: () => ({ km, steps, sprintLeft, sensorOn, room, cad, donors, ytOn, ytMsg, cheerCount }) };
 resize(); requestAnimationFrame(frame);
 }
 
